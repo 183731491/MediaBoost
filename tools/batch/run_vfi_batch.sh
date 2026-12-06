@@ -49,7 +49,8 @@ LOGDIR="${LOGDIR:-$ROOT/work}"
 VID_EXTS=" mp4 mkv mov avi wmv flv ts m4v webm "
 : "${VFI_CRF:=16}"
 : "${VFI_PRESET:=p5}"
-COMMON=(--task vfi --target-fps 60 --vfi-encoder hevc_nvenc --vfi-preset "$VFI_PRESET" --vfi-crf "$VFI_CRF" --workers 2)
+: "${WORKERS:=2}"
+COMMON=(--task vfi --target-fps 60 --vfi-encoder hevc_nvenc --vfi-preset "$VFI_PRESET" --vfi-crf "$VFI_CRF" --workers "$WORKERS")
 [ -n "${EXTRA_ARGS:-}" ] && COMMON+=(${EXTRA_ARGS})
 MODE="${1:-eps}"
 
@@ -213,7 +214,7 @@ print(make_job_workdir(Path(sys.argv[1]), Path(sys.argv[2]))
 
 cleanup_finished() {  # dir 模式回收"已完成集"的段目录（成品存在且目录 10 分钟没人写）
   "$PY" - "$WORKROOT" "$OUTROOT" "$1" <<'PYEOF' 2>/dev/null
-import json, shutil, sys, time
+import json, re, shutil, sys, time
 from pathlib import Path
 work, outroot, part = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3]
 outdir = outroot / part
@@ -230,7 +231,9 @@ for d in work.iterdir():
         continue
     if src.parent.name != part:
         continue
-    if not (outdir / f"{src.stem}_60fps.mp4").exists():
+    stem_out = re.sub(r"(?<!\d)\d{2}fps", "60fps", src.stem, count=1) if re.search(r"(?<!\d)\d{2}fps", src.stem) else f"{src.stem}_60fps"
+    candidates = (f"{stem_out}.mkv", f"{stem_out}.mp4", f"{src.stem}_60fps.mkv", f"{src.stem}_60fps.mp4")
+    if not any((outdir / name).exists() for name in candidates):
         continue
     if time.time() - d.stat().st_mtime < 600:
         continue

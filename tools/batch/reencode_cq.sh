@@ -7,7 +7,7 @@
 set -u
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$ROOT" || exit 1
-TARGET="${1:?用法: reencode_crf24.sh <目录|文件> [crf] [gpu]}"
+TARGET="${1:?用法: reencode_cq.sh <目录|文件> [crf] [gpu]}"
 CRF="${2:-24}"
 GPU="${3:-0}"
 PRESET="${PRESET:-p5}"
@@ -30,7 +30,8 @@ same_media() {  # $1/$2 = "帧数 时长"；帧数必须一致，时长允许 0.
 }
 
 one() {  # $1=文件
-  local f="$1" base="${1%.mkv}" tmp="${1%.mkv}.reenc.mkv" before after sz0 rc manifest
+  local f="$1" ext="${1##*.}" base="${1%.*}" tmp before after sz0 rc manifest
+  tmp="${base}.reenc.${ext}"
   manifest="$ROOT/work/done_cq${CRF}_$(basename "$(dirname "$f")").txt"
   if [ -f "${base}.crf${CRF}" ] || grep -Fxq "$(basename "$f")" "$manifest" 2>/dev/null; then
     say "跳过 $(basename "$f")（清单里已有）"
@@ -63,8 +64,8 @@ say "===== 开始重编码：$TARGET  cq=$CRF preset=$PRESET gpu=$GPU ====="
 n=0; ok=0; fail=0
 if [ -d "$TARGET" ]; then
   shopt -s nullglob
-  for f in "$TARGET"/*.mkv; do
-    case "$f" in *.reenc.mkv) continue;; esac
+  for f in "$TARGET"/*.mkv "$TARGET"/*.mp4; do
+    case "$f" in *.reenc.mkv|*.reenc.mp4) continue;; esac
     n=$((n + 1))
     if one "$f"; then ok=$((ok + 1)); else fail=$((fail + 1)); fi
   done

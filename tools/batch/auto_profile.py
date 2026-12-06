@@ -2,8 +2,8 @@
 """按源片特征自动推荐插帧参数（CRF / batch / chunk / workers），代替手工试错。
 
 用法:
-    uv run python work/auto_profile.py "F:/data/诛仙/S1"            # 只看推荐
-    uv run python work/auto_profile.py "F:/data/诛仙/S1" --ratio 1.0
+    uv run python tools/batch/auto_profile.py "F:/data/诛仙/S1"            # 只看推荐
+    uv run python tools/batch/auto_profile.py "F:/data/诛仙/S1" --ratio 1.0
 
 原理:
   - CRF 不是按绝对码率选，而是按「源片每像素信息量」和「目标码率」定。
@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import argparse
 import json
 import math
 import subprocess
@@ -62,11 +63,11 @@ def predict_bitrate(cq: int, pixels: int) -> float:
 
 
 def vfi_batch(pixels: int) -> tuple[int, int]:
-    """返回 (batch, chunk)。2160p 用 batch 4 会打满显存导致 NVENC 段编码失败，故 >=8Mpx 固定 2。"""
+    """返回 (batch, chunk)。2160p（>=8Mpx）用 batch 2 防爆显存；1608p（5~8Mpx）用 4；其余用 8。"""
     if pixels >= 8_000_000:
         return 2, 16
     if pixels >= 5_000_000:
-        return 2, 16
+        return 4, 16
     return 8, 0
 
 
@@ -78,17 +79,15 @@ def gpu_count() -> int:
     return max(1, len([x for x in r.stdout.split() if x.strip().isdigit()]))
 
 
-def main() -> int:
-    args = [a for a in sys.argv[1:] if not a.startswith("--")]
-    if not args:
-        print(__doc__)
-        return 2
-    src = Path(args[0])
-    emit = "--emit" in sys.argv[1:]
-    ratio = 1.0
-    for a in sys.argv[1:]:
-        if a.startswith("--ratio"):
-            ratio = float(a.split("=", 1)[1]) if "=" in a else 1.0
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="按源片特征自动推荐插帧参数")
+    ap.add_argument("src_dir", type=Path, help="源视频目录")
+    ap.add_argument("--emit", action="store_true", help="输出可直接 eval 的 shell 环境变量")
+    ap.add_argument("--ratio", type=float, default=1.0, help="目标码率倍率（默认 1.0）")
+    ns = ap.parse_args(argv)
+    src: Path = ns.src_dir
+    emit: bool = ns.emit
+    ratio: float = ns.ratio
     files = sorted(p for p in src.iterdir() if p.is_file() and p.suffix.lower() in {".mp4", ".mkv", ".mov", ".ts"})
     if not files:
         print(f"目录里没有视频：{src}")

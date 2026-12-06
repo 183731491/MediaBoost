@@ -76,11 +76,12 @@ B(cq) ≈ 7.9 Mbps × (像素数 / 1920×1080) × 1.81^((24 - cq)/6)
 
 要点：**4K 上 cq < 24 几乎压不动**（都是 27–31 Mbps），真正省体积要从 26 起步；1080p 在 cq24 就已经接近饱和。
 
-`--vfi-batch` 的取值（覆盖 comfycli 的自动档，见下节坑 3）：
+`--vfi-batch` 的取值（与 `resolve_vfi_batch()` 保持一致）：
 
 | 像素数 | batch | chunk |
 |---|---|---|
-| ≥ 5 Mpx（2160p/1608p）| 2 | 16 |
+| ≥ 8 Mpx（2160p 及以上）| 2 | 16 |
+| 5 ~ 8 Mpx（如 3840×1608）| 4 | 16 |
 | 其余（1080p 及以下）| 8 | 0 |
 
 ## 4. 行为约定
@@ -96,7 +97,7 @@ B(cq) ≈ 7.9 Mbps × (像素数 / 1920×1080) × 1.81^((24 - cq)/6)
 
 1. **`hevc_nvenc` 不认 `-crf`**：传了会被静默忽略，退回默认 2 Mbps（画质塌方且看不出来）。必须 `-rc vbr -cq N -b:v 0`。comfycli 内部是对的（`src/comfycli/vfi.py`），自己写 ffmpeg 命令时注意
 2. **消费级卡 NVENC 并发会话上限 = 3**：同卡第 4 路报 `OpenEncodeSessionEx failed: incompatible client key`。并行转码按每卡 3 路规划
-3. **2160p 用 `--vfi-batch 4` 会崩**：显存打满 23.8/24 GB，NVENC 段编码报 `[Errno 22]`；用 batch 2（速度不变）。comfycli 的自动档 `≥12Mpx→2` 会把 8.3 Mpx 的 2160p 判成 4，**这是 `resolve_vfi_batch()` 的待修点**
+3. **2160p 用 `--vfi-batch 4` 会崩**：显存打满 23.8/24 GB，NVENC 段编码报 `[Errno 22]`；用 batch 2（显存约 11 GB，速度不变）。`resolve_vfi_batch()` 已将降档阈值调整为 `≥8 Mpx → 2`、`5~8 Mpx → 4`、`其余 → 8`
 4. **`-hwaccel cuda` 对纯 NVENC 转码无收益**（实测 38 s vs 32 s，更慢）
 5. **文件名里的 `25fps`**：源站命名带帧率，直接继承会出现「60fps 的片子叫 25fps」，见命名规则
 6. **别用 `&` 拼多个 `nohup`**：一次误操作会把同一批启动两次，两个 ffmpeg 抢同一个临时文件导致校验失败。启动后确认 `nvidia-smi` 或进程数

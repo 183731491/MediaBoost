@@ -8,7 +8,7 @@
 #   tools/batch/run_batch.sh "F:/data/光阴之外" "G:/data"
 #
 # 可覆盖（显式指定则优先于自动推导）:
-#   VFI_CRF=30 EXTRA_ARGS="--vfi-batch 2" RATIO=1.2 GPU_TEMP_MAX=60 ./work/run_batch.sh ...
+#   VFI_CRF=30 EXTRA_ARGS="--vfi-batch 2" RATIO=1.2 GPU_TEMP_MAX=60 tools/batch/run_batch.sh ...
 #   RATIO>1 表示输出码率比「源码率×帧率比」更高（更保守、更大）
 set -u
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -51,6 +51,6 @@ GUESSW="$(dirname "$OUTROOT")/$(basename "$OUTROOT")_work"
 [ -d "$GUESSW" ] && WORKROOT="$GUESSW"
 SRCROOT="$SRCROOT" PARTS="$PARTS" OUTROOT="$OUTROOT" WORKROOT="$WORKROOT" \
   GPU_TEMP_MAX="${GPU_TEMP_MAX:-60}" OUT_EXT="${OUT_EXT:-mkv}" \
-  VFI_CRF="$CRF" EXTRA_ARGS="$ARGS --workers $AUTO_WORKERS" \
+  WORKERS="${WORKERS:-$AUTO_WORKERS}" VFI_CRF="$CRF" EXTRA_ARGS="$ARGS" \
   nohup "${CMD[@]}" >>"${LOGDIR:-$ROOT/work}/${TAG}_batch.out" 2>&1 &
 echo "[auto] 已后台启动，日志 ${LOGDIR:-$ROOT/work}/${TAG}_batch.out（pid $!）"
