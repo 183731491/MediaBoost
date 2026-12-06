@@ -1,5 +1,5 @@
 version = 1
-revision = 3
+revision = 2
 requires-python = ">=3.11"
 resolution-markers = [
     "python_full_version >= '3.12' and sys_platform == 'win32'",
@@ -335,9 +335,7 @@ wheels = [
 name = "mediaboost"
 version = "0.2.0"
 source = { editable = "." }
-
-[package.optional-dependencies]
-vfi = [
+dependencies = [
     { name = "av", version = "18.1.1", source = { registry = "https://mirrors.aliyun.com/pypi/simple/" }, marker = "python_full_version < '3.12'" },
     { name = "av", version = "19.0.2", source = { registry = "https://mirrors.aliyun.com/pypi/simple/" }, marker = "python_full_version >= '3.12'" },
     { name = "numpy", version = "2.4.6", source = { registry = "https://mirrors.aliyun.com/pypi/simple/" }, marker = "python_full_version < '3.12'" },
@@ -357,15 +355,14 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "av", marker = "extra == 'vfi'", specifier = ">=14.0" },
-    { name = "numpy", marker = "extra == 'vfi'", specifier = ">=2.0" },
-    { name = "safetensors", marker = "extra == 'vfi'", specifier = ">=0.5" },
-    { name = "spandrel", marker = "extra == 'vfi'", specifier = ">=0.4" },
-    { name = "torch", marker = "sys_platform == 'win32' and extra == 'vfi'", specifier = ">=2.5", index = "https://mirrors.nju.edu.cn/pytorch/whl/cu130" },
-    { name = "torch", marker = "sys_platform != 'win32' and extra == 'vfi'", specifier = ">=2.5" },
-    { name = "torchvision", marker = "sys_platform == 'win32' and extra == 'vfi'", specifier = ">=0.20", index = "https://mirrors.nju.edu.cn/pytorch/whl/cu130" },
+    { name = "av", specifier = ">=14.0" },
+    { name = "numpy", specifier = ">=2.0" },
+    { name = "safetensors", specifier = ">=0.5" },
+    { name = "spandrel", specifier = ">=0.4" },
+    { name = "torch", marker = "sys_platform != 'win32'", specifier = ">=2.5" },
+    { name = "torch", marker = "sys_platform == 'win32'", specifier = ">=2.5", index = "https://mirrors.nju.edu.cn/pytorch/whl/cu130" },
+    { name = "torchvision", marker = "sys_platform == 'win32'", specifier = ">=0.20", index = "https://mirrors.nju.edu.cn/pytorch/whl/cu130" },
 ]
-provides-extras = ["vfi"]
 
 [package.metadata.requires-dev]
 dev = [

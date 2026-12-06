@@ -422,7 +422,7 @@ def resolve_vfi_python(*, extra_pkgs: Sequence[str] = ()) -> str:
     pkg_list = "、".join(("torch", "av", "safetensors", "numpy", *extra_pkgs))
     sys.exit(
         f"找不到同时包含 {pkg_list} 的 Python 环境。\n"
-        "请运行 `uv sync --extra vfi` 创建本地环境，或设置环境变量 MEDIABOOST_PY 指向含依赖的 Python 可执行文件。"
+        "请运行 `uv sync` 创建本地环境，或设置环境变量 MEDIABOOST_PY 指向含依赖的 Python 可执行文件。"
     )
 
 

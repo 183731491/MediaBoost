@@ -23,10 +23,7 @@ classifiers = [
     "Programming Language :: Python :: 3.15",
     "Topic :: Multimedia :: Video",
 ]
-dependencies = []
-
-[project.optional-dependencies]
-vfi = [
+dependencies = [
     "av>=14.0",
     "numpy>=2.0",
     "safetensors>=0.5",
@@ -46,7 +43,7 @@ default = true
 # Windows 上 PyPI/Mirror 的 torch 是 CPU-only 构建，需从 PyTorch CUDA 索引取 GPU 版；
 # macOS / Linux 不受影响（仍走默认 PyPI 索引）。
 # 索引指向国内镜像（官方 download.pytorch.org 在境内经常龟速/断流）。
-# 想用官方源或换别的 CUDA 版本：改下面的 url 后 `uv lock && uv sync --extra vfi`。
+# 想用官方源或换别的 CUDA 版本：改下面的 url 后 `uv lock && uv sync`。
 [[tool.uv.index]]
 name = "pytorch-cu130"
 url = "https://mirrors.nju.edu.cn/pytorch/whl/cu130"

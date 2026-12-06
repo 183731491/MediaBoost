@@ -25,7 +25,7 @@ else
 fi
 TAG="${3:-$PARTS}"
 
-OUT="$(uv run --no-sync python tools/batch/auto_profile.py "$SRCDIR" --emit ${RATIO:+--ratio "$RATIO"})" || exit 1
+OUT="$(uv run python tools/batch/auto_profile.py "$SRCDIR" --emit ${RATIO:+--ratio "$RATIO"})" || exit 1
 AUTO_CRF="$(printf '%s\n' "$OUT" | sed -n 's/^export VFI_CRF=//p')"
 AUTO_ARGS="$(printf '%s\n' "$OUT" | sed -n 's/^export EXTRA_ARGS="\(.*\)"$/\1/p')"
 AUTO_WORKERS="$(printf '%s\n' "$OUT" | sed -n 's/^export WORKERS=//p')"

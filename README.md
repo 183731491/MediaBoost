@@ -28,50 +28,50 @@
 使用 [`uv`](https://docs.astral.sh/uv/)（macOS 与 Windows 通用）：
 
 ```bash
-# 安装完整功能（含 RIFE 补帧依赖与开发测试工具）
-uv sync --extra vfi
+# 安装完整功能（含补帧、AI 超分依赖与开发测试工具）
+uv sync
 ```
 
-> **Windows NVIDIA CUDA 说明**：PyPI 及其镜像上的 `torch` / `torchvision` 都只有 CPU-only 构建，因此 `pyproject.toml` 已用 `[[tool.uv.index]]`（cu130 索引）+ `[tool.uv.sources]` 的 `sys_platform == 'win32'` 标记，让 `uv sync --extra vfi` **自动装 GPU 版**（torch 2.14.1+cu130 / torchvision 0.29.1+cu130），无需再手动替换。
+> **Windows NVIDIA CUDA 说明**：PyPI 及其镜像上的 `torch` / `torchvision` 都只有 CPU-only 构建，因此 `pyproject.toml` 已用 `[[tool.uv.index]]`（cu130 索引）+ `[tool.uv.sources]` 的 `sys_platform == 'win32'` 标记，让 `uv sync` **自动装 GPU 版**（torch 2.14.1+cu130 / torchvision 0.29.1+cu130），无需再手动替换。
 >
-> 该索引默认指向国内镜像 `https://mirrors.nju.edu.cn/pytorch/whl/cu130`（官方 `download.pytorch.org` 在境内经常龟速/断流）；想改用官方源或别的 CUDA 版本，改 `pyproject.toml` 里这个 index 的 `url` 后执行 `uv lock && uv sync --extra vfi`。macOS / Linux 不受影响，仍从默认索引安装。
+> 该索引默认指向国内镜像 `https://mirrors.nju.edu.cn/pytorch/whl/cu130`（官方 `download.pytorch.org` 在境内经常龟速/断流）；想改用官方源或别的 CUDA 版本，改 `pyproject.toml` 里这个 index 的 `url` 后执行 `uv lock && uv sync`。macOS / Linux 不受影响，仍从默认索引安装。
 
 ## 快速上手
 
 ### 统一 CLI（推荐）
 
 ```bash
-# 提示：完成 `uv sync --extra vfi` 后，执行 `uv run` 请带 `--no-sync` 或 `--extra vfi`
-# （不带参数时 uv 会按空默认依赖重同步，把 torch/av/numpy 裁掉）。
-
 # 查看帮助与版本
-uv run --no-sync mediaboost --version
-uv run --no-sync mediaboost --help
+uv run mediaboost --version
+uv run mediaboost --help
 
 # 单文件：仅补帧（默认 2×；传 --target-fps 支持非整数倍如 24 → 60fps）
-uv run --no-sync mediaboost run --input in.mp4 --out out_60fps.mp4 --task vfi --target-fps 60
+uv run mediaboost run --input in.mp4 --out out_60fps.mp4 --task vfi --target-fps 60
 
 # 单文件：AI 超分（先用 --limit 41 试跑前 1~2 秒看画质与耗时）
-uv run --no-sync mediaboost upscale --input in_720p.mp4 --out preview_2k.mp4 --scale 2.0 --limit 41
-uv run --no-sync mediaboost upscale --input in_720p.mp4 --out out_2k.mp4 --scale 2.0
+uv run mediaboost upscale --input in_720p.mp4 --out preview_2k.mp4 --scale 2.0 --limit 41
+uv run mediaboost upscale --input in_720p.mp4 --out out_2k.mp4 --scale 2.0
 
 # 单文件：AI 超分 + RIFE 补帧一条龙（默认先低帧率超分，再补帧到 60fps）
-uv run --no-sync mediaboost run --input in_720p_24fps.mp4 --out out_2k_60fps.mp4 --task both --scale 2.0 --target-fps 60
+uv run mediaboost run --input in_720p_24fps.mp4 --out out_2k_60fps.mp4 --task both --scale 2.0 --target-fps 60
 
 # 整目录批量补帧（先 dry-run 预览，再正式执行）
-uv run --no-sync mediaboost run --input-dir "/path/to/series" --task vfi --target-fps 60 --dry-run
-uv run --no-sync mediaboost run --input-dir "/path/to/series" --task vfi --target-fps 60 --cooldown 10 --log-file work/batch.log
+uv run mediaboost run --input-dir "/path/to/series" --task vfi --target-fps 60 --dry-run
+uv run mediaboost run --input-dir "/path/to/series" --task vfi --target-fps 60 --cooldown 10 --log-file work/batch.log
 ```
 
-> **4K 显存说明**：`--vfi-batch` / `--batch` 默认 `0`（自动按像素数选）：`<5Mpx`（1080p 及以下）用 8，`5~8Mpx`（如 3840×1608）自动降为 4，`≥8Mpx`（3840×2160 = 8.3Mpx、5K 等）再用 2——2160p 用 4 会把 24 GB 显存吃到 23.8 GB，导致 NVENC 段编码失败（batch 2 约 11 GB，速度无损）。也可手动传入正整数覆盖。
+> **智能自动选参说明**：`mediaboost run` / `mediaboost vfi` 的编码器（`--vfi-encoder auto`）、预设（`--vfi-preset auto`）、质量（`--vfi-crf 0` / `--vfi-quality 0`）、批大小（`--vfi-batch 0`）、分块（`--vfi-chunk 0`）与并发卡数（`--workers 0`）默认全部开启**按源视频信息 + 本机硬件智能推导**：
+> - **编码器与预设**：NVIDIA GPU 自动选 `hevc_nvenc` + `p5`，macOS 自动选 `hevc_videotoolbox`，无硬编退回 `libx265` + `medium`。
+> - **质量（CRF/CQ）**：根据源片分辨率、源码率与帧率比（`target_fps / src_fps`）自动反解目标码率对应的 `cq/crf`（范围 `16~36`，避免低码率源片体积暴涨，也可传 `--vfi-bitrate-ratio 1.2` 或显式 `--vfi-crf` 覆盖）。
+> - **显存与批大小**：按分辨率像素数与实际 GPU 显存自动分档（24 GB 卡：`<5Mpx` 用 `batch=8, chunk=32`，`5~8Mpx` 用 `batch=4, chunk=16`，`≥8Mpx` 如 `3840×2160` 用 `batch=2, chunk=16`；12 GB / 8 GB 卡自动再降档）。任何参数均可显式传参覆盖。
 
 Windows PowerShell 示例：
 
 ```powershell
 $env:MEDIABOOST_COMFY_DIR = "D:\ComfyUI"
 $env:MEDIABOOST_RIFE_MODEL = "D:\Models\rife_v4.26.safetensors"
-uv run --no-sync mediaboost upscale --input "D:\Videos\ep1.mp4" --out "D:\Videos\ep1_2k.mp4" --scale 2.0 --encoder hevc_nvenc
-uv run --no-sync mediaboost run --input "D:\Videos\ep1.mp4" --out "D:\Videos\ep1_2k_60fps.mp4" --task both --target-fps 60 --vfi-encoder hevc_nvenc
+uv run mediaboost upscale --input "D:\Videos\ep1.mp4" --out "D:\Videos\ep1_2k.mp4" --scale 2.0 --encoder hevc_nvenc
+uv run mediaboost run --input "D:\Videos\ep1.mp4" --out "D:\Videos\ep1_2k_60fps.mp4" --task both --target-fps 60
 ```
 
 ## 常用环境变量
@@ -128,8 +128,7 @@ tools/batch/run_batch.sh "F:/data/诛仙/S1"
 ## 开发与测试
 
 ```bash
-# 注意：uv run 会按 pyproject 的默认依赖同步环境，不带 --extra vfi 会把 torch/av/numpy 裁掉
-uv run --extra vfi pytest
-uv run --no-sync ruff check
-uv run --no-sync ruff format --check
+uv run pytest
+uv run ruff check
+uv run ruff format --check
 ```

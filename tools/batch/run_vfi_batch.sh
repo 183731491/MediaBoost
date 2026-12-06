@@ -325,7 +325,7 @@ run_single() {  # $1 = 相对路径（S1-S2/013.mkv）或绝对路径；$2 = 可
   wdir="$(jobdir "$src")" || { say "无法计算工作目录（请检查 Python 环境 $PY）"; return 1; }
   say "单文件模式：$src（无 cooldown；看门狗 ${WATCHDOG_MIN} 分钟）"
   if run_guarded "one:$part/$stem" "$LOGDIR/ep_${part}_${safe}.out" "$wdir" "$OUTROOT/$part" \
-    uv run --no-sync mediaboost run --input "$src" --out "$dst" "${COMMON[@]}" \
+    uv run mediaboost run --input "$src" --out "$dst" "${COMMON[@]}" \
       --workdir "$wdir" --log-file "$LOGDIR/ep_${part}_${safe}.log"; then
     say "完成 → $(du -h "$dst" 2>/dev/null | cut -f1) $dst"
     rm -rf "$wdir"
@@ -355,7 +355,7 @@ run_eps() {
       fi
       wdir="$(jobdir "$src")" || { say "无法计算工作目录：$src"; echo "$part/$base" >>"$LOGDIR/failures.txt"; continue; }
       if run_guarded "eps:$part/$stem" "$LOGDIR/ep_${part}_${safe}.out" "$wdir" "$outdir" \
-        uv run --no-sync mediaboost run --input "$src" --out "$dst" "${COMMON[@]}" \
+        uv run mediaboost run --input "$src" --out "$dst" "${COMMON[@]}" \
           --workdir "$wdir" --log-file "$LOGDIR/ep_${part}_${safe}.log"; then
         say "完成 $part/$stem → $(du -h "$dst" 2>/dev/null | cut -f1)"
         rm -rf "$wdir"
@@ -374,7 +374,7 @@ run_dir() {
     outdir="$OUTROOT/$part"
     mkdir -p "$outdir"
     if run_guarded "dir:$part" "$LOGDIR/batch_${part}.out" "$WORKROOT" "$outdir" \
-      uv run --no-sync mediaboost run --input-dir "$SRCROOT/$part" --out-dir "$outdir" "${COMMON[@]}" \
+      uv run mediaboost run --input-dir "$SRCROOT/$part" --out-dir "$outdir" "${COMMON[@]}" \
         --cooldown 5 --workdir "$WORKROOT" --log-file "$LOGDIR/batch_${part}.log"; then
       say "===== $part 完成 ====="
       cleanup_finished "$part"
