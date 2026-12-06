@@ -15,7 +15,7 @@ from collections.abc import Sequence
 from fractions import Fraction
 from pathlib import Path
 
-from comfycli.config import (
+from mediaboost.config import (
     default_rife_model,
     default_work_dir,
     ensure_utf8_stdio,
@@ -23,8 +23,8 @@ from comfycli.config import (
     install_termination_handlers,
     sanitize_name,
 )
-from comfycli.manifest import Manifest, is_segment_ready, parse_shard, select_shard_segments
-from comfycli.media import (
+from mediaboost.manifest import Manifest, is_segment_ready, parse_shard, select_shard_segments
+from mediaboost.media import (
     PipeStderrCollector,
     atomic_output,
     concat_videos,
@@ -469,7 +469,7 @@ def process_segment(
     import numpy as np
     import torch
 
-    from comfycli.models.ifnet import pad_to_patch_size
+    from mediaboost.models.ifnet import pad_to_patch_size
 
     width, height, fps = info["W"], info["H"], info["fps"]
     ratio = info["fps_frac"] / info["out_fps_frac"]
@@ -806,7 +806,7 @@ def add_arguments(ap: argparse.ArgumentParser) -> argparse.ArgumentParser:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    ap = argparse.ArgumentParser(description="Comfycli RIFE 2x 批处理补帧（MPS/CUDA/CPU 异步流水线）")
+    ap = argparse.ArgumentParser(description="MediaBoost RIFE 2x 批处理补帧（MPS/CUDA/CPU 异步流水线）")
     return add_arguments(ap)
 
 
@@ -868,7 +868,7 @@ def run_vfi(args: argparse.Namespace) -> None:
 
     import torch
 
-    from comfycli.models.ifnet import load_rife_model
+    from mediaboost.models.ifnet import load_rife_model
 
     device = resolve_device(args.device)
     dtype = resolve_dtype(args.dtype, device)

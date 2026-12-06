@@ -24,7 +24,7 @@
 #   VFI_CRF=16         x265/nvenc 质量档（越小越清晰、越大越小体积；1080p 低码率源片可用 24）
 #   VFI_PRESET=p5      nvenc 预设（p1 最快 … p7 最慢最小）
 #   OUT_EXT=mp4        eps/one 成品容器：mp4 或 mkv（dir 模式固定 mp4）
-#   EXTRA_ARGS=""      额外传给 comfycli run 的参数，如 "--vfi-batch 2 --vfi-chunk 16"
+#   EXTRA_ARGS=""      额外传给 mediaboost run 的参数，如 "--vfi-batch 2 --vfi-chunk 16"
 set -u
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$ROOT" || exit 1
@@ -45,7 +45,7 @@ LOGDIR="${LOGDIR:-$ROOT/work}"
 : "${TEMP_POLL:=20}"      # 温度轮询间隔秒
 : "${TEMP_PLATEAU_MIN:=5}"   # 温度连续 N 分钟不再下降即视为到底（桌面占用 GPU 时降不到目标）
 : "${TEMP_WAIT_MAX:=1800}" # 等温最长时长（安全阀，超时后照常继续）
-: "${OUT_EXT:=mp4}"   # eps/one 模式的成品容器后缀（mp4 或 mkv；dir 模式由 comfycli 内部固定 mp4）
+: "${OUT_EXT:=mp4}"   # eps/one 模式的成品容器后缀（mp4 或 mkv；dir 模式由 mediaboost 内部固定 mp4）
 VID_EXTS=" mp4 mkv mov avi wmv flv ts m4v webm "
 : "${VFI_CRF:=16}"
 : "${VFI_PRESET:=p5}"
@@ -56,14 +56,14 @@ MODE="${1:-eps}"
 
 say() { echo "[$(date '+%F %H:%M:%S')] $*" | tee -a "$LOGDIR/zhuxian_watchdog.log"; }
 
-kill_comfycli() {
+kill_mediaboost() {
   # 先按进程树杀（连带 ffmpeg / shard python），再按命令行兜底清扫
-  taskkill /F /T /IM comfycli.exe >/dev/null 2>&1
+  taskkill /F /T /IM mediaboost.exe >/dev/null 2>&1
   "$PY" - <<'PYEOF' >/dev/null 2>&1
 import subprocess, sys
 ps = subprocess.run(
     ["powershell", "-NoProfile", "-Command",
-     "Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -match 'comfycli' } | ForEach-Object { $_.ProcessId }"],
+     "Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -match 'mediaboost' } | ForEach-Object { $_.ProcessId }"],
     capture_output=True, text=True,
 ).stdout.split()
 for pid in ps:
@@ -123,7 +123,7 @@ run_guarded() {  # $1=标签 $2=stdout 文件 $3=监控目录 $4=输出目录 $5
       fi
       if [ $((now - last_change)) -ge $((WATCHDOG_MIN * 60)) ]; then
         say "[$label] 看门狗：${WATCHDOG_MIN} 分钟没有新段完成且输出无写入（段数=$n），判定卡死 → 杀进程重试"
-        kill_comfycli
+        kill_mediaboost
         echo "__DONE__ rc=killed" >>"$out"
         break
       fi
@@ -203,11 +203,11 @@ existing_output() {  # $1=输出目录 $2=源词干；成品存在则回显路�
   return 1
 }
 
-jobdir() {  # 与 comfycli 内部 make_job_workdir 完全一致，保证能复用已有段
+jobdir() {  # 与 mediaboost 内部 make_job_workdir 完全一致，保证能复用已有段
   "$PY" -c "
 import sys
 from pathlib import Path
-from comfycli.pipeline import make_job_workdir
+from mediaboost.pipeline import make_job_workdir
 print(make_job_workdir(Path(sys.argv[1]), Path(sys.argv[2]))
 )" "$WORKROOT" "$1" 2>/dev/null || echo "$WORKROOT/job_$(date +%s)"
 }
@@ -272,7 +272,7 @@ run_single() {  # $1 = 相对路径（S1-S2/013.mkv）或绝对路径；$2 = 可
   wdir="$(jobdir "$src")"
   say "单文件模式：$src（无 cooldown；看门狗 ${WATCHDOG_MIN} 分钟）"
   if run_guarded "one:$part/$stem" "$LOGDIR/ep_${part}_${safe}.out" "$wdir" "$OUTROOT/$part" \
-    uv run comfycli run --input "$src" --out "$dst" "${COMMON[@]}" \
+    uv run mediaboost run --input "$src" --out "$dst" "${COMMON[@]}" \
       --workdir "$wdir" --log-file "$LOGDIR/ep_${part}_${safe}.log"; then
     say "完成 → $(du -h "$dst" 2>/dev/null | cut -f1) $dst"
     rm -rf "$wdir"
@@ -302,7 +302,7 @@ run_eps() {
       fi
       wdir="$(jobdir "$src")"
       if run_guarded "eps:$part/$stem" "$LOGDIR/ep_${part}_${safe}.out" "$wdir" "$outdir" \
-        uv run comfycli run --input "$src" --out "$dst" "${COMMON[@]}" \
+        uv run mediaboost run --input "$src" --out "$dst" "${COMMON[@]}" \
           --workdir "$wdir" --log-file "$LOGDIR/ep_${part}_${safe}.log"; then
         say "完成 $part/$stem → $(du -h "$dst" 2>/dev/null | cut -f1)"
         rm -rf "$wdir"
@@ -321,7 +321,7 @@ run_dir() {
     outdir="$OUTROOT/$part"
     mkdir -p "$outdir"
     if run_guarded "dir:$part" "$LOGDIR/batch_${part}.out" "$WORKROOT" "$outdir" \
-      uv run comfycli run --input-dir "$SRCROOT/$part" --out-dir "$outdir" "${COMMON[@]}" \
+      uv run mediaboost run --input-dir "$SRCROOT/$part" --out-dir "$outdir" "${COMMON[@]}" \
         --cooldown 5 --workdir "$WORKROOT" --log-file "$LOGDIR/batch_${part}.log"; then
       say "===== $part 完成 ====="
       cleanup_finished "$part"
@@ -342,10 +342,10 @@ do_status() {
   du -sh "$WORKROOT" 2>/dev/null | sed 's/^/  /'
   ls -1t "$WORKROOT" 2>/dev/null | head -3 | sed 's/^/  /'
   echo "== 运行中 =="
-  if tasklist /FI "IMAGENAME eq comfycli.exe" 2>/dev/null | grep -qi comfycli; then
-    tasklist /FI "IMAGENAME eq comfycli.exe" 2>/dev/null | grep -i comfycli | sed 's/^/  /'
+  if tasklist /FI "IMAGENAME eq mediaboost.exe" 2>/dev/null | grep -qi mediaboost; then
+    tasklist /FI "IMAGENAME eq mediaboost.exe" 2>/dev/null | grep -i mediaboost | sed 's/^/  /'
   else
-    echo "  (无 comfycli 进程)"
+    echo "  (无 mediaboost 进程)"
   fi
   nvidia-smi --query-gpu=index,temperature.gpu,power.draw,utilization.gpu --format=csv,noheader | sed 's/^/  GPU /'
   echo "== 失败清单 =="

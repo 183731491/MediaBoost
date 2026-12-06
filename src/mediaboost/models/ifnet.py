@@ -228,7 +228,7 @@ def load_rife_model(model_path: Path, device: str, dtype: torch.dtype) -> IFNet:
     if not model_path.exists():
         raise FileNotFoundError(
             f"找不到 RIFE 模型权重: {model_path}\n"
-            "请通过 --model 或环境变量 COMFYCLI_RIFE_MODEL / RIFE_MODEL 指定权重路径。"
+            "请通过 --model 或环境变量 MEDIABOOST_RIFE_MODEL / RIFE_MODEL 指定权重路径。"
         )
     if model_path.suffix.lower() == ".safetensors":
         sd = load_file(str(model_path))

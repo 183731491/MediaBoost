@@ -6,7 +6,7 @@ import pytest
 
 torch = pytest.importorskip("torch")
 
-from comfycli.models.ifnet import (  # noqa: E402
+from mediaboost.models.ifnet import (  # noqa: E402
     IFNet,
     detect_rife_config,
     load_rife_model,

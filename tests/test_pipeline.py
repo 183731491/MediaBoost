@@ -3,9 +3,9 @@ from __future__ import annotations
 from argparse import Namespace
 from pathlib import Path
 
-from comfycli.cli import build_parser as build_cli_parser
-from comfycli.config import _has_vfi_deps, sanitize_name
-from comfycli.pipeline import (
+from mediaboost.cli import build_parser as build_cli_parser
+from mediaboost.config import _has_vfi_deps, sanitize_name
+from mediaboost.pipeline import (
     derive_batch_out_path,
     make_job_workdir,
     natural_sort_key,

@@ -3,9 +3,9 @@ requires = ["hatchling>=1.25"]
 build-backend = "hatchling.build"
 
 [project]
-name = "Comfycli"
+name = "mediaboost"
 version = "0.2.0"
-description = "Cross-platform AI video super-resolution (SeedVR2) and frame interpolation (RIFE) CLI (macOS & Windows)"
+description = "Cross-platform AI media enhancement CLI (video super-resolution & frame interpolation, macOS & Windows)"
 readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "MIT" }
@@ -63,12 +63,12 @@ dev = [
 ]
 
 [project.scripts]
-comfycli = "comfycli.cli:main"
-comfycli-vfi = "comfycli.vfi:main"
-comfycli-upscale = "comfycli.upscale:main"
+mediaboost = "mediaboost.cli:main"
+mediaboost-vfi = "mediaboost.vfi:main"
+mediaboost-upscale = "mediaboost.upscale:main"
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/comfycli"]
+packages = ["src/mediaboost"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

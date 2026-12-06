@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from comfycli.vfi import (
+from mediaboost.vfi import (
     _segment_encode_cmd,
     decode_from,
     mark_eof_remaining,
@@ -139,8 +139,8 @@ def test_resolve_vfi_batch_auto_and_explicit():
 def test_vfi_process_segment_surfaces_ffmpeg_stderr_on_pipe_failure(monkeypatch, tmp_path: Path):
     np = pytest.importorskip("numpy")
     torch = pytest.importorskip("torch")
-    import comfycli.vfi as vfi_mod
-    from comfycli.models.ifnet import IFNet
+    import mediaboost.vfi as vfi_mod
+    from mediaboost.models.ifnet import IFNet
 
     frames = [np.zeros((64, 64, 3), dtype=np.uint8) for _ in range(4)]
     monkeypatch.setattr(vfi_mod, "decode_from", lambda *_a, **_kw: iter(frames))
@@ -190,10 +190,10 @@ def test_vfi_process_segment_surfaces_ffmpeg_stderr_on_pipe_failure(monkeypatch,
 
 
 def test_vfi_help_does_not_import_torch():
-    """Importing comfycli.vfi and printing --help must not require torch or av."""
+    """Importing mediaboost.vfi and printing --help must not require torch or av."""
     code = (
         "import sys; "
-        "import comfycli.vfi as v; "
+        "import mediaboost.vfi as v; "
         "assert 'torch' not in sys.modules; "
         "assert 'av' not in sys.modules; "
         "p = v.build_parser(); "
@@ -209,7 +209,7 @@ def test_vfi_help_does_not_import_torch():
 def test_vfi_process_segment_and_nonzero_start_time_e2e(tmp_path: Path):
     torch = pytest.importorskip("torch")
     pytest.importorskip("av")
-    from comfycli.models.ifnet import IFNet
+    from mediaboost.models.ifnet import IFNet
 
     src = tmp_path / "offset.ts"
     subprocess.run(

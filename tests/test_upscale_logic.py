@@ -6,14 +6,14 @@ from argparse import Namespace
 from fractions import Fraction
 from pathlib import Path
 
-from comfycli.config import (
+from mediaboost.config import (
     _has_comfy_deps,
     default_comfy_dir,
     default_seedvr2_model,
     default_seedvr2_vae,
     default_upscale_model,
 )
-from comfycli.upscale import (
+from mediaboost.upscale import (
     _segment_encode_cmd,
     align_seedvr2_frames,
     compute_output_dims,
@@ -117,12 +117,19 @@ def test_comfy_and_seedvr2_discovery_cross_platform(tmp_path: Path, monkeypatch)
     unet.write_bytes(b"u")
     vae.write_bytes(b"v")
 
-    monkeypatch.setenv("COMFYCLI_COMFY_DIR", str(comfy_dir))
+    monkeypatch.setenv("MEDIABOOST_COMFY_DIR", str(comfy_dir))
+    monkeypatch.delenv("COMFYCLI_COMFY_DIR", raising=False)
+    monkeypatch.delenv("MEDIABOOST_SEEDVR2_MODEL", raising=False)
     monkeypatch.delenv("COMFYCLI_SEEDVR2_MODEL", raising=False)
     monkeypatch.delenv("SEEDVR2_MODEL", raising=False)
+    monkeypatch.delenv("MEDIABOOST_SEEDVR2_VAE", raising=False)
     monkeypatch.delenv("COMFYCLI_SEEDVR2_VAE", raising=False)
     monkeypatch.delenv("SEEDVR2_VAE", raising=False)
 
+    assert default_comfy_dir() == comfy_dir
+    # Legacy COMFYCLI_* fallback still works when MEDIABOOST_* is unset
+    monkeypatch.delenv("MEDIABOOST_COMFY_DIR")
+    monkeypatch.setenv("COMFYCLI_COMFY_DIR", str(comfy_dir))
     assert default_comfy_dir() == comfy_dir
     assert default_seedvr2_model(comfy_dir).name == "seedvr2_7b_int8_convrot.safetensors"
     assert default_seedvr2_vae(comfy_dir).name == "seedvr2_ema_vae_fp16.safetensors"
@@ -168,17 +175,18 @@ def test_default_upscale_model_discovery(tmp_path: Path, monkeypatch):
     up_dir.mkdir(parents=True)
     m = up_dir / "2x_custom_span.safetensors"
     m.write_bytes(b"x")
+    monkeypatch.delenv("MEDIABOOST_UPSCALE_MODEL", raising=False)
     monkeypatch.delenv("COMFYCLI_UPSCALE_MODEL", raising=False)
     monkeypatch.delenv("UPSCALE_MODEL", raising=False)
-    monkeypatch.setenv("COMFYCLI_COMFY_DIR", str(comfy_dir))
+    monkeypatch.setenv("MEDIABOOST_COMFY_DIR", str(comfy_dir))
     assert default_upscale_model(comfy_dir).suffix in (".safetensors", ".pth")
 
 
 def test_upscale_help_does_not_import_torch():
-    """Importing comfycli.upscale and building parser must not require torch, spandrel, av, or comfy."""
+    """Importing mediaboost.upscale and building parser must not require torch, spandrel, av, or comfy."""
     code = (
         "import sys; "
-        "import comfycli.upscale as u; "
+        "import mediaboost.upscale as u; "
         "assert 'torch' not in sys.modules; "
         "assert 'spandrel' not in sys.modules; "
         "assert 'av' not in sys.modules; "

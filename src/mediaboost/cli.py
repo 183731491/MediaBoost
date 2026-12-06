@@ -1,20 +1,20 @@
-"""Unified Comfycli command-line interface."""
+"""Unified MediaBoost command-line interface."""
 
 from __future__ import annotations
 
 import argparse
 from collections.abc import Sequence
 
-from comfycli import __version__, pipeline, upscale, vfi
-from comfycli.config import ensure_utf8_stdio
+from mediaboost import __version__, pipeline, upscale, vfi
+from mediaboost.config import ensure_utf8_stdio
 
 
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
-        prog="comfycli",
-        description="Comfycli — 跨平台 AI 视频超分（SeedVR2）与补帧（RIFE）命令行工具（macOS & Windows）",
+        prog="mediaboost",
+        description="MediaBoost — 跨平台 AI 媒体增强命令行工具（视频超分 / 补帧，macOS & Windows）",
     )
-    ap.add_argument("--version", action="version", version=f"Comfycli {__version__}")
+    ap.add_argument("--version", action="version", version=f"MediaBoost {__version__}")
     sub = ap.add_subparsers(dest="command", required=True)
 
     run_p = sub.add_parser("run", help="单文件或整目录批量调度（AI 超分 / 补帧 / 一条龙）")

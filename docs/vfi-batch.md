@@ -95,7 +95,7 @@ B(cq) ≈ 7.9 Mbps × (像素数 / 1920×1080) × 1.81^((24 - cq)/6)
 
 ## 5. 已知坑（都是实际踩过的）
 
-1. **`hevc_nvenc` 不认 `-crf`**：传了会被静默忽略，退回默认 2 Mbps（画质塌方且看不出来）。必须 `-rc vbr -cq N -b:v 0`。comfycli 内部是对的（`src/comfycli/vfi.py`），自己写 ffmpeg 命令时注意
+1. **`hevc_nvenc` 不认 `-crf`**：传了会被静默忽略，退回默认 2 Mbps（画质塌方且看不出来）。必须 `-rc vbr -cq N -b:v 0`。mediaboost 内部是对的（`src/mediaboost/vfi.py`），自己写 ffmpeg 命令时注意
 2. **消费级卡 NVENC 并发会话上限 = 3**：同卡第 4 路报 `OpenEncodeSessionEx failed: incompatible client key`。并行转码按每卡 3 路规划
 3. **2160p 用 `--vfi-batch 4` 会崩**：显存打满 23.8/24 GB，NVENC 段编码报 `[Errno 22]`；用 batch 2（显存约 11 GB，速度不变）。`resolve_vfi_batch()` 已将降档阈值调整为 `≥8 Mpx → 2`、`5~8 Mpx → 4`、`其余 → 8`
 4. **`-hwaccel cuda` 对纯 NVENC 转码无收益**（实测 38 s vs 32 s，更慢）
@@ -132,7 +132,7 @@ PARALLEL=6 CQ=30 tools/batch/reencode_pool.sh "G:/data/诛仙_60fps/S3" "G:/data
 ## 7. 换机器后的最小复现步骤
 
 ```powershell
-git clone <repo> D:\Comfycli; cd D:\Comfycli
+git clone <repo> D:\MediaBoost; cd D:\MediaBoost
 uv sync --extra vfi
 uv run python -c "import torch; print(torch.cuda.is_available())"     # 应为 True
 tools/batch/run_batch.sh "F:/data/诛仙/S1"                             # Git Bash 里执行

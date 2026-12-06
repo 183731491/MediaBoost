@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from comfycli.media import (
+from mediaboost.media import (
     PipeStderrCollector,
     atomic_output,
     count_frames,

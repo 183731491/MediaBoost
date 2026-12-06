@@ -56,7 +56,7 @@ def project_root() -> Path:
 
 
 def default_work_dir(stage: str) -> Path:
-    base = os.environ.get("COMFYCLI_WORK_DIR")
+    base = os.environ.get("MEDIABOOST_WORK_DIR") or os.environ.get("COMFYCLI_WORK_DIR")
     if base:
         return Path(base).expanduser() / stage
     return project_root() / "work" / stage
@@ -64,7 +64,11 @@ def default_work_dir(stage: str) -> Path:
 
 def default_rife_model() -> Path:
     """Resolve the default RIFE weights path from env or standard model locations."""
-    env_model = os.environ.get("COMFYCLI_RIFE_MODEL") or os.environ.get("RIFE_MODEL")
+    env_model = (
+        os.environ.get("MEDIABOOST_RIFE_MODEL")
+        or os.environ.get("COMFYCLI_RIFE_MODEL")
+        or os.environ.get("RIFE_MODEL")
+    )
     if env_model:
         return Path(env_model).expanduser()
 
@@ -99,7 +103,11 @@ def default_comfy_dir(explicit: str | None = None, *, platform: str | None = Non
     """Locate a local ComfyUI installation directory across macOS, Windows, and Linux."""
     if explicit:
         return Path(explicit).expanduser()
-    env_dir = os.environ.get("COMFYCLI_COMFY_DIR") or os.environ.get("COMFY_DIR")
+    env_dir = (
+        os.environ.get("MEDIABOOST_COMFY_DIR")
+        or os.environ.get("COMFYCLI_COMFY_DIR")
+        or os.environ.get("COMFY_DIR")
+    )
     if env_dir:
         return Path(env_dir).expanduser()
 
@@ -124,7 +132,11 @@ def _shared_model_roots(comfy_dir: Path | None = None) -> list[Path]:
 
 def default_seedvr2_model(comfy_dir: Path | None = None) -> Path:
     """Resolve the default SeedVR2 diffusion model path (prefers 7B/3B INT8 weights)."""
-    env_model = os.environ.get("COMFYCLI_SEEDVR2_MODEL") or os.environ.get("SEEDVR2_MODEL")
+    env_model = (
+        os.environ.get("MEDIABOOST_SEEDVR2_MODEL")
+        or os.environ.get("COMFYCLI_SEEDVR2_MODEL")
+        or os.environ.get("SEEDVR2_MODEL")
+    )
     if env_model:
         return Path(env_model).expanduser()
 
@@ -150,7 +162,11 @@ def default_seedvr2_model(comfy_dir: Path | None = None) -> Path:
 
 def default_seedvr2_vae(comfy_dir: Path | None = None) -> Path:
     """Resolve the default SeedVR2 EMA VAE path."""
-    env_vae = os.environ.get("COMFYCLI_SEEDVR2_VAE") or os.environ.get("SEEDVR2_VAE")
+    env_vae = (
+        os.environ.get("MEDIABOOST_SEEDVR2_VAE")
+        or os.environ.get("COMFYCLI_SEEDVR2_VAE")
+        or os.environ.get("SEEDVR2_VAE")
+    )
     if env_vae:
         return Path(env_vae).expanduser()
 
@@ -174,7 +190,11 @@ def default_seedvr2_vae(comfy_dir: Path | None = None) -> Path:
 
 def default_upscale_model(comfy_dir: Path | None = None) -> Path:
     """Resolve the default Spandrel AI upscale model path (prefers 2x photorealistic RealPLKSR/SPAN)."""
-    env_model = os.environ.get("COMFYCLI_UPSCALE_MODEL") or os.environ.get("UPSCALE_MODEL")
+    env_model = (
+        os.environ.get("MEDIABOOST_UPSCALE_MODEL")
+        or os.environ.get("COMFYCLI_UPSCALE_MODEL")
+        or os.environ.get("UPSCALE_MODEL")
+    )
     if env_model:
         return Path(env_model).expanduser()
 
@@ -247,7 +267,7 @@ def resolve_comfy_python(comfy_dir: Path | None = None, explicit: str | None = N
     candidates: list[Path] = []
     if explicit:
         candidates.append(Path(explicit).expanduser())
-    for env_key in ("COMFYCLI_COMFY_PY", "COMFY_PY"):
+    for env_key in ("MEDIABOOST_COMFY_PY", "COMFYCLI_COMFY_PY", "COMFY_PY"):
         val = os.environ.get(env_key)
         if val:
             candidates.append(Path(val).expanduser())
@@ -281,7 +301,7 @@ def resolve_comfy_python(comfy_dir: Path | None = None, explicit: str | None = N
 
     sys.exit(
         "找不到可运行 SeedVR2 的 ComfyUI Python 环境（需包含 torch、torchvision、av、safetensors 与 ComfyUI）。\n"
-        "请设置环境变量 COMFYCLI_COMFY_DIR 指向 ComfyUI 根目录，或设置 COMFYCLI_COMFY_PY 指向其 Python 解释器。"
+        "请设置环境变量 MEDIABOOST_COMFY_DIR 指向 ComfyUI 根目录，或设置 MEDIABOOST_COMFY_PY 指向其 Python 解释器。"
     )
 
 
@@ -370,7 +390,7 @@ def _has_vfi_deps(py: Path) -> bool:
 def resolve_vfi_python() -> str:
     """Find a Python interpreter with torch, av, safetensors, and numpy installed."""
     candidates: list[Path] = []
-    for env_key in ("COMFYCLI_PY", "COMFY_PY"):
+    for env_key in ("MEDIABOOST_PY", "COMFYCLI_PY", "COMFY_PY"):
         val = os.environ.get(env_key)
         if val:
             candidates.append(Path(val).expanduser())
@@ -409,14 +429,14 @@ def resolve_vfi_python() -> str:
 
     sys.exit(
         "找不到同时包含 torch、av、safetensors、numpy 的 Python 环境。\n"
-        "请运行 `uv sync --extra vfi` 创建本地环境，或设置环境变量 COMFYCLI_PY 指向含依赖的 Python 可执行文件。"
+        "请运行 `uv sync --extra vfi` 创建本地环境，或设置环境变量 MEDIABOOST_PY 指向含依赖的 Python 可执行文件。"
     )
 
 
 def configure_logging(log_file: Path | None = None, level: int = logging.INFO) -> logging.Logger:
-    """Configure root logger for Comfycli with clean console + optional file output."""
+    """Configure root logger for MediaBoost with clean console + optional file output."""
     ensure_utf8_stdio()
-    logger = logging.getLogger("comfycli")
+    logger = logging.getLogger("mediaboost")
     logger.setLevel(level)
     logger.propagate = False
 

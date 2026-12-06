@@ -1,6 +1,6 @@
-# Comfycli
+# MediaBoost
 
-跨平台 AI 视频超分（**Spandrel 通用高速 AI / SeedVR2 单步扩散**）与补帧（**RIFE 任意帧率**）命令行工具，原生支持 **macOS（Apple Silicon MPS + VideoToolbox）** 与 **Windows（NVIDIA CUDA + NVENC / CPU）**，同时兼容 Linux。
+跨平台 AI 媒体增强命令行工具，当前内置视频超分（**Spandrel 通用高速 AI / SeedVR2 单步扩散**）与补帧（**RIFE 任意帧率**），原生支持 **macOS（Apple Silicon MPS + VideoToolbox）** 与 **Windows（NVIDIA CUDA + NVENC / CPU）**，同时兼容 Linux。
 
 ## 核心特性
 
@@ -8,7 +8,7 @@
   - **Spandrel 高速引擎（默认，零 ComfyUI 依赖）**：内置三级异步流水线，支持 `RealPLKSR`、`SPAN`、`Compact`、`Real-ESRGAN`、`SwinIR`、`HAT` 等 42 种开源架构（默认推荐 `2xPublic_realplksr_dysample_layernorm_real.safetensors` 写实 2× 权重），兼顾高画质与批量速度。
   - **SeedVR2 扩散精修引擎（`--engine seedvr2`）**：无头复用本机 ComfyUI 核心运行字节跳动 SeedVR2（3B / 7B INT8）单步扩散模型，内置 Apple Silicon MPS `Conv3d → Conv2d` 5× 提速优化，适合短片极致精修。
 - **独立 RIFE 任意帧率补帧**：零 ComfyUI 运行时依赖，内置纯 PyTorch `IFNet` 与三级异步流水线，支持 2× 倍频及任意 `--target-fps`（如 `24fps → 60fps`、`23.976 → 59.94fps`），含头部特征复用与轻量切镜防鬼影。
-- **一条龙最优顺序**：`comfycli run --task both` 默认**先对低帧率原片做 SeedVR2 超分，再 RIFE 补帧**（如 `24fps → 2K → 60fps`），减少 60% 超分计算量并提升光流精度。
+- **一条龙最优顺序**：`mediaboost run --task both` 默认**先对低帧率原片做超分，再 RIFE 补帧**（如 `24fps → 2K → 60fps`），减少 60% 超分计算量并提升光流精度。
 - **精确分数帧率与色彩透传**：完整保留 `29.97 → 59.94`（`60000/1001`）、`23.976 → 47.952` 与 `BT.709` / 色彩范围元数据。
 - **长视频分段、断点续跑与原子落盘**：SeedVR2 按 `4n+1` 帧分段 + 段前预热重叠上下文，RIFE 关键帧对齐分段；`manifest.json` 原子保存、输出文件临时落盘再原子替换，中断时回收整棵子进程树。
 - **单文件 & 整目录批量队列**：自然集数排序、高帧率自动跳过、同名输出冲突检测、散热冷却间隔、分片多 worker 并行且无损合入源音轨。
@@ -20,7 +20,7 @@
   - **macOS**：`brew install ffmpeg`
   - **Windows**：`winget install Gyan.FFmpeg` 或 `scoop install ffmpeg`
 - **SeedVR2 模型与 ComfyUI**（仅 `upscale` / `both` 需要）：
-  - 本机已安装包含 SeedVR2 核心节点的 ComfyUI（默认自动发现 `~/ComfyUI-Installs/ComfyUI/ComfyUI`、`~/ComfyUI`、`C:\ComfyUI` 等路径，或设置 `COMFYCLI_COMFY_DIR`）。
+  - 本机已安装包含 SeedVR2 核心节点的 ComfyUI（默认自动发现 `~/ComfyUI-Installs/ComfyUI/ComfyUI`、`~/ComfyUI`、`C:\ComfyUI` 等路径，或设置 `MEDIABOOST_COMFY_DIR`）。
   - SeedVR2 权重：`seedvr2_7b_int8_convrot.safetensors`（或 `3b`）与 `seedvr2_ema_vae_fp16.safetensors`。
 
 ## 安装
@@ -42,22 +42,22 @@ uv sync --extra vfi
 
 ```bash
 # 查看帮助与版本
-uv run comfycli --version
-uv run comfycli --help
+uv run mediaboost --version
+uv run mediaboost --help
 
 # 单文件：仅补帧（默认 2×；传 --target-fps 支持非整数倍如 24 → 60fps）
-uv run comfycli run --input in.mp4 --out out_60fps.mp4 --task vfi --target-fps 60
+uv run mediaboost run --input in.mp4 --out out_60fps.mp4 --task vfi --target-fps 60
 
-# 单文件：SeedVR2 AI 超分（先用 --limit 41 试跑前 1~2 秒看画质与耗时）
-uv run comfycli upscale --input in_720p.mp4 --out preview_2k.mp4 --scale 2.0 --limit 41
-uv run comfycli upscale --input in_720p.mp4 --out out_2k.mp4 --scale 2.0
+# 单文件：AI 超分（先用 --limit 41 试跑前 1~2 秒看画质与耗时）
+uv run mediaboost upscale --input in_720p.mp4 --out preview_2k.mp4 --scale 2.0 --limit 41
+uv run mediaboost upscale --input in_720p.mp4 --out out_2k.mp4 --scale 2.0
 
-# 单文件：SeedVR2 AI 超分 + RIFE 补帧一条龙（默认先低帧率超分，再补帧到 60fps）
-uv run comfycli run --input in_720p_24fps.mp4 --out out_2k_60fps.mp4 --task both --scale 2.0 --target-fps 60
+# 单文件：AI 超分 + RIFE 补帧一条龙（默认先低帧率超分，再补帧到 60fps）
+uv run mediaboost run --input in_720p_24fps.mp4 --out out_2k_60fps.mp4 --task both --scale 2.0 --target-fps 60
 
 # 整目录批量补帧（先 dry-run 预览，再正式执行）
-uv run comfycli run --input-dir "/path/to/series" --task vfi --target-fps 60 --dry-run
-uv run comfycli run --input-dir "/path/to/series" --task vfi --target-fps 60 --cooldown 10 --log-file work/batch.log
+uv run mediaboost run --input-dir "/path/to/series" --task vfi --target-fps 60 --dry-run
+uv run mediaboost run --input-dir "/path/to/series" --task vfi --target-fps 60 --cooldown 10 --log-file work/batch.log
 ```
 
 > **4K 显存说明**：`--vfi-batch` / `--batch` 默认 `0`（自动按像素数选）：低于 4K（≤5Mpx）用 8，4K（如 3840×1640 / 3840×2160）自动降为 4（实测约 16.9 GB/进程，速度无损约 107 ms/输入帧，避免与 `--workers 2` 并跑时把 24 GB 显存打满导致 NVENC 编码失败），5K 及以上（≥12Mpx，如 5120×2880）再用 2；也可手动传入正整数覆盖。
@@ -65,23 +65,26 @@ uv run comfycli run --input-dir "/path/to/series" --task vfi --target-fps 60 --c
 Windows PowerShell 示例：
 
 ```powershell
-$env:COMFYCLI_COMFY_DIR = "D:\ComfyUI"
-$env:COMFYCLI_RIFE_MODEL = "D:\Models\rife_v4.26.safetensors"
-uv run comfycli upscale --input "D:\Videos\ep1.mp4" --out "D:\Videos\ep1_2k.mp4" --scale 2.0 --encoder hevc_nvenc
-uv run comfycli run --input "D:\Videos\ep1.mp4" --out "D:\Videos\ep1_2k_60fps.mp4" --task both --target-fps 60 --vfi-encoder hevc_nvenc
+$env:MEDIABOOST_COMFY_DIR = "D:\ComfyUI"
+$env:MEDIABOOST_RIFE_MODEL = "D:\Models\rife_v4.26.safetensors"
+uv run mediaboost upscale --input "D:\Videos\ep1.mp4" --out "D:\Videos\ep1_2k.mp4" --scale 2.0 --encoder hevc_nvenc
+uv run mediaboost run --input "D:\Videos\ep1.mp4" --out "D:\Videos\ep1_2k_60fps.mp4" --task both --target-fps 60 --vfi-encoder hevc_nvenc
 ```
 
 ## 常用环境变量
 
+> 旧前缀 `COMFYCLI_*` 仍保留作为向后兼容兜底。
+
 | 变量名 | 说明 |
 | --- | --- |
-| `COMFYCLI_RIFE_MODEL` / `RIFE_MODEL` | RIFE 模型权重路径（默认查找 `./models/rife_v4.26.safetensors` 与 `~/ComfyUI-Shared/models/frame_interpolation/rife_v4.26.safetensors`） |
-| `COMFYCLI_COMFY_DIR` / `COMFY_DIR` | 本机 ComfyUI 根目录（用于无头加载 SeedVR2 核心） |
-| `COMFYCLI_COMFY_PY` | 执行 SeedVR2 的 ComfyUI Python 路径（默认自动发现 ComfyUI `.venv`） |
-| `COMFYCLI_SEEDVR2_MODEL` / `SEEDVR2_MODEL` | SeedVR2 扩散模型权重路径（默认自动发现 `seedvr2_7b_int8_convrot.safetensors` / `3b`） |
-| `COMFYCLI_SEEDVR2_VAE` / `SEEDVR2_VAE` | SeedVR2 EMA VAE 权重路径（默认自动发现 `seedvr2_ema_vae_fp16.safetensors`） |
-| `COMFYCLI_PY` | 指定执行 RIFE 补帧子进程的 Python 路径 |
-| `COMFYCLI_WORK_DIR` | 覆盖默认中间工作目录（默认 `./work`） |
+| `MEDIABOOST_RIFE_MODEL` / `RIFE_MODEL` | RIFE 模型权重路径（默认查找 `./models/rife_v4.26.safetensors` 与 `~/ComfyUI-Shared/models/frame_interpolation/rife_v4.26.safetensors`） |
+| `MEDIABOOST_UPSCALE_MODEL` / `UPSCALE_MODEL` | Spandrel 超分模型权重路径 |
+| `MEDIABOOST_COMFY_DIR` / `COMFY_DIR` | 本机 ComfyUI 根目录（仅 `--engine seedvr2` 无头加载需要） |
+| `MEDIABOOST_COMFY_PY` | 执行 SeedVR2 的 ComfyUI Python 路径（默认自动发现 ComfyUI `.venv`） |
+| `MEDIABOOST_SEEDVR2_MODEL` / `SEEDVR2_MODEL` | SeedVR2 扩散模型权重路径（默认自动发现 `seedvr2_7b_int8_convrot.safetensors` / `3b`） |
+| `MEDIABOOST_SEEDVR2_VAE` / `SEEDVR2_VAE` | SeedVR2 EMA VAE 权重路径（默认自动发现 `seedvr2_ema_vae_fp16.safetensors`） |
+| `MEDIABOOST_PY` | 指定执行 RIFE 补帧子进程的 Python 路径 |
+| `MEDIABOOST_WORK_DIR` | 覆盖默认中间工作目录（默认 `./work`） |
 
 ## 项目结构
 
@@ -89,8 +92,8 @@ uv run comfycli run --input "D:\Videos\ep1.mp4" --out "D:\Videos\ep1_2k_60fps.mp
 .
 ├── pyproject.toml           # 包元数据、依赖与 CLI 入口
 ├── .python-version          # 默认 Python 版本（3.14）
-├── src/comfycli/
-│   ├── cli.py               # 统一命令行入口（comfycli run / vfi / upscale）
+├── src/mediaboost/
+│   ├── cli.py               # 统一命令行入口（mediaboost run / vfi / upscale）
 │   ├── config.py            # 跨平台路径/ComfyUI/模型发现、命名清洗、信号与日志
 │   ├── media.py             # FFmpeg/FFprobe 封装、concat 转义、原子输出
 │   ├── manifest.py          # 原子 Manifest 断点续跑与均衡分片计算

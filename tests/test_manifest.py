@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from comfycli.manifest import (
+from mediaboost.manifest import (
     Manifest,
     is_segment_ready,
     parse_shard,

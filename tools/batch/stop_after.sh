@@ -26,8 +26,8 @@ while :; do
     # 只杀批处理续跑脚本本身，不碰其它进程
     MSYS_NO_PATHCONV=1 powershell -NoProfile -Command "Get-CimInstance Win32_Process | Where-Object { \$_.Name -eq 'bash.exe' -and \$_.CommandLine -match 'run_vfi_batch\.sh' } | ForEach-Object { Stop-Process -Id \$_.ProcessId -Force -ErrorAction SilentlyContinue }" >>"$LOG" 2>&1
     sleep 8
-    # 收尾：万一还有本集的 comfycli 残留进程（正常情况下已退出）
-    MSYS_NO_PATHCONV=1 powershell -NoProfile -Command "Get-CimInstance Win32_Process | Where-Object { \$_.CommandLine -match 'comfycli\.vfi|comfycli\.upscale' } | ForEach-Object { Stop-Process -Id \$_.ProcessId -Force -ErrorAction SilentlyContinue }" >>"$LOG" 2>&1
+    # 收尾：万一还有本集的 mediaboost 残留进程（正常情况下已退出）
+    MSYS_NO_PATHCONV=1 powershell -NoProfile -Command "Get-CimInstance Win32_Process | Where-Object { \$_.CommandLine -match 'mediaboost\.vfi|mediaboost\.upscale' } | ForEach-Object { Stop-Process -Id \$_.ProcessId -Force -ErrorAction SilentlyContinue }" >>"$LOG" 2>&1
     echo "[$(date '+%F %H:%M:%S')] 已停止（可随时用 tools/batch/run_vfi_batch.sh eps 继续）" >> "$LOG"
     exit 0
   fi

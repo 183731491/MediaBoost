@@ -12,7 +12,7 @@ from collections.abc import Iterator, Sequence
 from fractions import Fraction
 from pathlib import Path
 
-from comfycli.config import find_binary
+from mediaboost.config import find_binary
 
 STANDARD_RATES: tuple[Fraction, ...] = (
     Fraction(24000, 1001),

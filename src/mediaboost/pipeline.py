@@ -17,7 +17,7 @@ import time
 from collections.abc import Sequence
 from pathlib import Path
 
-from comfycli.config import (
+from mediaboost.config import (
     VIDEO_EXTS,
     configure_logging,
     default_comfy_dir,
@@ -28,11 +28,11 @@ from comfycli.config import (
     resolve_vfi_python,
     sanitize_name,
 )
-from comfycli.media import probe_video_meta
-from comfycli.upscale import COLOR_FIX_CHOICES, ENGINE_CHOICES, compute_output_dims
-from comfycli.vfi import VFI_ENCODERS
+from mediaboost.media import probe_video_meta
+from mediaboost.upscale import COLOR_FIX_CHOICES, ENGINE_CHOICES, compute_output_dims
+from mediaboost.vfi import VFI_ENCODERS
 
-logger = logging.getLogger("comfycli")
+logger = logging.getLogger("mediaboost")
 
 _RES_PATTERN = re.compile(r"(?<![A-Za-z0-9])\d{3,4}[xX]\d{3,4}(?![A-Za-z0-9])")
 _FPS_PATTERN = re.compile(r"(?<![A-Za-z0-9])\d+(?:\.\d+)?fps(?![A-Za-z0-9])", flags=re.IGNORECASE)
@@ -364,7 +364,7 @@ def _build_vfi_cmd(
     cmd = [
         rife_py,
         "-m",
-        "comfycli.vfi",
+        "mediaboost.vfi",
         "--input",
         str(src),
         "--segment",
@@ -415,7 +415,7 @@ def _build_upscale_cmd(
     cmd = [
         sr_py,
         "-m",
-        "comfycli.upscale",
+        "mediaboost.upscale",
         "--input",
         str(src),
         "--engine",
@@ -587,7 +587,7 @@ def run_one_video(
                 if args.ffprobe:
                     merge_extra += ["--ffprobe", args.ffprobe]
                 if not merge_parts(
-                    "comfycli.vfi",
+                    "mediaboost.vfi",
                     stage_src,
                     stage_dst,
                     workdir / "vfi",
@@ -629,7 +629,7 @@ def run_one_video(
                 if args.ffprobe:
                     merge_extra += ["--ffprobe", args.ffprobe]
                 if not merge_parts(
-                    "comfycli.upscale",
+                    "mediaboost.upscale",
                     stage_src,
                     stage_dst,
                     workdir / "upscale",
@@ -733,9 +733,9 @@ def add_arguments(ap: argparse.ArgumentParser) -> argparse.ArgumentParser:
     ap.add_argument("--spandrel-overlap", type=int, default=32, help="Spandrel 瓦片重叠（默认 32）")
     ap.add_argument("--sr-vae", default=None, help="SeedVR2 EMA VAE 路径（默认自动发现）")
     ap.add_argument(
-        "--comfy-dir", default=None, help="ComfyUI 安装根目录（也可通过 COMFYCLI_COMFY_DIR 指定）"
+        "--comfy-dir", default=None, help="ComfyUI 安装根目录（也可通过 MEDIABOOST_COMFY_DIR 指定）"
     )
-    ap.add_argument("--comfy-py", default=None, help="ComfyUI Python 路径（也可通过 COMFYCLI_COMFY_PY 指定）")
+    ap.add_argument("--comfy-py", default=None, help="ComfyUI Python 路径（也可通过 MEDIABOOST_COMFY_PY 指定）")
     ap.add_argument("--sr-segment-frames", type=int, default=41, help="SeedVR2 每段帧数（4n+1，默认 41）")
     ap.add_argument("--sr-overlap", type=int, default=4, help="SeedVR2 段前预热重叠帧数（默认 4）")
     ap.add_argument("--sr-chunk-frames", type=int, default=0, help="SeedVR2 显存时间分块帧数（0=自动）")
@@ -757,7 +757,7 @@ def add_arguments(ap: argparse.ArgumentParser) -> argparse.ArgumentParser:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    ap = argparse.ArgumentParser(description="Comfycli 跨平台 SeedVR2 AI 超分 + RIFE 补帧调度器")
+    ap = argparse.ArgumentParser(description="MediaBoost 跨平台 AI 超分 + RIFE 补帧调度器")
     return add_arguments(ap)
 
 

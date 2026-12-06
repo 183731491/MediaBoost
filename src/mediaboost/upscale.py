@@ -15,7 +15,7 @@ from collections.abc import Sequence
 from fractions import Fraction
 from pathlib import Path
 
-from comfycli.config import (
+from mediaboost.config import (
     default_comfy_dir,
     default_seedvr2_model,
     default_seedvr2_vae,
@@ -28,8 +28,8 @@ from comfycli.config import (
     resolve_comfy_python,
     sanitize_name,
 )
-from comfycli.manifest import Manifest, is_segment_ready, parse_shard, select_shard_segments
-from comfycli.media import (
+from mediaboost.manifest import Manifest, is_segment_ready, parse_shard, select_shard_segments
+from mediaboost.media import (
     PipeStderrCollector,
     atomic_output,
     concat_videos,
@@ -41,7 +41,7 @@ from comfycli.media import (
     probe_video_full,
     remux_faststart,
 )
-from comfycli.vfi import (
+from mediaboost.vfi import (
     decode_from,
     has_nvidia_gpu,
     mark_eof_remaining,
@@ -272,7 +272,7 @@ def _load_spandrel_model(model_path: Path, device: str, dtype):
     if not model_path.exists():
         raise FileNotFoundError(
             f"找不到 AI 超分模型权重: {model_path}\n"
-            "请通过 --model 或环境变量 COMFYCLI_UPSCALE_MODEL 指定 .safetensors / .pth 权重路径。"
+            "请通过 --model 或环境变量 MEDIABOOST_UPSCALE_MODEL 指定 .safetensors / .pth 权重路径。"
         )
     desc = spandrel.ModelLoader(device=torch.device("cpu")).load_from_file(str(model_path))
     if not isinstance(desc, spandrel.ImageModelDescriptor):
@@ -560,7 +560,7 @@ def _reexec_in_comfy_python(comfy_dir: Path, comfy_py: str) -> None:
         PYTHONUNBUFFERED="1",
         PYTHONUTF8="1",
         PYTHONIOENCODING="utf-8",
-        COMFYCLI_SR_IN_COMFY_PY="1",
+        MEDIABOOST_SR_IN_COMFY_PY="1",
     )
     src_dir = project_root() / "src"
     if src_dir.is_dir():
@@ -568,11 +568,11 @@ def _reexec_in_comfy_python(comfy_dir: Path, comfy_py: str) -> None:
         src_str = str(src_dir)
         if src_str not in existing.split(os.pathsep):
             env["PYTHONPATH"] = f"{src_str}{os.pathsep}{existing}" if existing else src_str
-    env["COMFYCLI_COMFY_DIR"] = str(comfy_dir)
+    env["MEDIABOOST_COMFY_DIR"] = str(comfy_dir)
     argv = sys.argv[1:]
     if argv and argv[0] == "upscale":
         argv = argv[1:]
-    cmd = [comfy_py, "-m", "comfycli.upscale", *argv]
+    cmd = [comfy_py, "-m", "mediaboost.upscale", *argv]
     proc = subprocess.Popen(cmd, env=env)
     try:
         rc = proc.wait()
@@ -589,7 +589,7 @@ def _install_mps_fast_conv3d() -> None:
     """Decompose MPS F.conv3d into exact contiguous F.conv2d sums (~3.5x faster on Apple Silicon)."""
     import torch.nn.functional as F
 
-    if getattr(F.conv3d, "_comfycli_mps_fast", False):
+    if getattr(F.conv3d, "_mediaboost_mps_fast", False):
         return
     orig_conv3d = F.conv3d
 
@@ -628,7 +628,7 @@ def _install_mps_fast_conv3d() -> None:
             .contiguous()
         )
 
-    _mps_fast_conv3d._comfycli_mps_fast = True  # type: ignore[attr-defined]
+    _mps_fast_conv3d._mediaboost_mps_fast = True  # type: ignore[attr-defined]
     F.conv3d = _mps_fast_conv3d  # type: ignore[assignment]
 
 
@@ -657,12 +657,12 @@ def _load_seedvr2_runtime(comfy_dir: Path, model_path: Path, vae_path: Path) -> 
     if not model_path.exists():
         raise FileNotFoundError(
             f"找不到 SeedVR2 模型权重: {model_path}\n"
-            "请通过 --model 或环境变量 COMFYCLI_SEEDVR2_MODEL 指定（如 seedvr2_7b_int8_convrot.safetensors）。"
+            "请通过 --model 或环境变量 MEDIABOOST_SEEDVR2_MODEL 指定（如 seedvr2_7b_int8_convrot.safetensors）。"
         )
     if not vae_path.exists():
         raise FileNotFoundError(
             f"找不到 SeedVR2 VAE 权重: {vae_path}\n"
-            "请通过 --vae 或环境变量 COMFYCLI_SEEDVR2_VAE 指定（如 seedvr2_ema_vae_fp16.safetensors）。"
+            "请通过 --vae 或环境变量 MEDIABOOST_SEEDVR2_VAE 指定（如 seedvr2_ema_vae_fp16.safetensors）。"
         )
 
     model = comfy.sd.load_diffusion_model(str(model_path), model_options={})
@@ -979,7 +979,7 @@ def add_arguments(ap: argparse.ArgumentParser) -> argparse.ArgumentParser:
 
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
-        description="Comfycli 跨平台 AI 视频超分引擎（Spandrel 高速 / SeedVR2 精修）"
+        description="MediaBoost 跨平台 AI 视频超分引擎（Spandrel 高速 / SeedVR2 精修）"
     )
     return add_arguments(ap)
 
@@ -1208,11 +1208,11 @@ def _run_seedvr2(
     if comfy_dir is None or not (comfy_dir / "comfy" / "sd.py").exists():
         sys.exit(
             "找不到本机 ComfyUI 目录，无法加载 SeedVR2。\n"
-            "请通过 --comfy-dir 或环境变量 COMFYCLI_COMFY_DIR 指定 ComfyUI 根目录。"
+            "请通过 --comfy-dir 或环境变量 MEDIABOOST_COMFY_DIR 指定 ComfyUI 根目录。"
         )
 
     if not _can_import_seedvr2(comfy_dir):
-        if os.environ.get("COMFYCLI_SR_IN_COMFY_PY") == "1":
+        if os.environ.get("MEDIABOOST_SR_IN_COMFY_PY") == "1":
             sys.exit(
                 f"当前 Python ({sys.executable}) 无法导入 SeedVR2 依赖（torch / torchvision / av / comfy）。"
             )
