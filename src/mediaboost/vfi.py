@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import math
 import subprocess
 import sys
 import time
@@ -31,6 +32,8 @@ from mediaboost.media import (
     fmt_eta,
     format_rate,
     has_nvidia_gpu,
+    is_nvenc_encoder,
+    is_vt_encoder,
     normalize_encoder,
     normalize_fps_fraction,
     probe_color,
@@ -58,16 +61,22 @@ __all__ = [
     "normalize_vfi_encoder",
     "plan_output_steps",
     "plan_segments",
+    "predict_vfi_bitrate",
     "probe",
     "process_segment",
     "resolve_device",
     "resolve_dtype",
     "resolve_out_fps_fraction",
     "resolve_vfi_batch",
+    "resolve_vfi_chunk",
+    "resolve_vfi_crf",
+    "resolve_vfi_preset",
+    "resolve_vfi_quality",
     "run_vfi",
 ]
 
 VFI_ENCODERS: tuple[str, ...] = (
+    "auto",
     "libx264",
     "libx265",
     "h264_videotoolbox",
@@ -92,16 +101,115 @@ def normalize_vfi_encoder(
 # 3840x1608（6.2Mpx）在 batch 4 下单卡约 18 GB，安全；1080p（2.1Mpx）在 8 下约 13 GB，安全。
 _AUTO_BATCH_TIERS = ((8_000_000, 2), (5_000_000, 4))
 
+# 实测标定的 NVENC HEVC p5 码率模型：1080p60 @ cq24 ≈ 7.9 Mbps，每 6 个 cq 档码率倍率 ≈ 1.81。
+_B0_HEVC_1080P60 = 7.9e6
+_PX0_1080P = 1920 * 1080
+_CQ_STEP_RATIO = 1.81
 
-def resolve_vfi_batch(requested: int, width: int, height: int) -> int:
-    """Resolve effective RIFE frame-pair batch size (0=auto adapts down for 4K+ to preserve VRAM/NVENC headroom)."""
+
+def resolve_vfi_batch(
+    requested: int,
+    width: int,
+    height: int,
+    *,
+    vram_gb: float | None = None,
+) -> int:
+    """Resolve effective RIFE frame-pair batch size (0=auto adapts to pixel count and GPU VRAM)."""
     if requested > 0:
         return requested
     pixels = max(0, width) * max(0, height)
-    for threshold, batch in _AUTO_BATCH_TIERS:
+    batch = 8
+    for threshold, tier_batch in _AUTO_BATCH_TIERS:
         if pixels >= threshold:
-            return batch
-    return 8
+            batch = tier_batch
+            break
+    if vram_gb is not None and vram_gb > 0:
+        if vram_gb < 10.0:
+            batch = max(1, min(batch, 1 if pixels >= 5_000_000 else 2))
+        elif vram_gb < 18.0:
+            batch = max(1, min(batch, 2 if pixels >= 5_000_000 else 4))
+    return batch
+
+
+def resolve_vfi_chunk(requested: int, width: int, height: int) -> int:
+    """Resolve frames moved to GPU per chunk (0=auto: 16 for 4K+, 32 below 4K)."""
+    if requested > 0:
+        return requested
+    pixels = max(0, width) * max(0, height)
+    return 16 if pixels >= 5_000_000 else 32
+
+
+def predict_vfi_bitrate(
+    cq: int,
+    pixels: int,
+    *,
+    out_fps: float = 60.0,
+    is_h264: bool = False,
+) -> float:
+    """Predict output bitrate (bps) for a given CQ/CRF, pixel count, output fps, and codec family."""
+    codec_mult = 1.35 if is_h264 else 1.0
+    fps_mult = max(out_fps, 1.0) / 60.0
+    return (
+        _B0_HEVC_1080P60 * codec_mult * (pixels / _PX0_1080P) * fps_mult * _CQ_STEP_RATIO ** ((24 - cq) / 6)
+    )
+
+
+def resolve_vfi_crf(
+    requested: int,
+    *,
+    width: int,
+    height: int,
+    src_fps: float,
+    out_fps: float,
+    src_bitrate: float,
+    encoder: str,
+    bitrate_ratio: float = 1.0,
+) -> int:
+    """Resolve effective CRF/CQ (0=auto matches source bitrate scaled by fps ratio and codec efficiency)."""
+    if requested > 0:
+        return requested
+    is_h264 = encoder in ("libx264", "h264_nvenc")
+    fallback = 20 if is_h264 else 24
+    pixels = max(0, width) * max(0, height)
+    if pixels <= 0 or src_fps <= 0 or out_fps <= 0 or src_bitrate <= 0 or bitrate_ratio <= 0:
+        return fallback
+    target_bps = src_bitrate * (out_fps / src_fps) * bitrate_ratio
+    base = predict_vfi_bitrate(24, pixels, out_fps=out_fps, is_h264=is_h264)
+    if base <= 0 or target_bps <= 0:
+        return fallback
+    cq = 24 - 6 * math.log(target_bps / base) / math.log(_CQ_STEP_RATIO)
+    return max(16, min(36, round(cq)))
+
+
+def resolve_vfi_preset(requested: str, encoder: str) -> str:
+    """Resolve encoder preset ('auto' picks p5 for NVENC and medium for software encoders)."""
+    if requested != "auto":
+        return requested
+    if is_nvenc_encoder(encoder):
+        return "p5"
+    if is_vt_encoder(encoder):
+        return "auto"
+    return "medium"
+
+
+def resolve_vfi_quality(requested: int, *, crf_equiv: int = 24) -> int:
+    """Resolve VideoToolbox quality 1~100 (0=auto maps from equivalent HEVC CRF/CQ)."""
+    if requested > 0:
+        return requested
+    return max(50, min(85, round(100 - crf_equiv * 1.25)))
+
+
+def _cuda_vram_gb(device: str) -> float | None:
+    if not device.startswith("cuda"):
+        return None
+    import torch
+
+    if not torch.cuda.is_available():
+        return None
+    try:
+        return torch.cuda.get_device_properties(device).total_memory / 2**30
+    except Exception:
+        return None
 
 
 def resolve_out_fps_fraction(src_fps_frac: Fraction, target_fps: float = 0.0) -> Fraction:
@@ -283,9 +391,9 @@ def process_segment(
     ratio = info["fps_frac"] / info["out_fps_frac"]
     is_first = seg["a"] == 0
     non_blocking = device.startswith("cuda")
-    batch_sz = resolve_vfi_batch(args.batch, width, height)
+    batch_sz = resolve_vfi_batch(args.batch, width, height, vram_gb=_cuda_vram_gb(device))
     pad = getattr(model, "pad_align", 1)
-    chunk = max(args.chunk, batch_sz + 1)
+    chunk = max(resolve_vfi_chunk(args.chunk, width, height), batch_sz + 1)
     want = seg["n"] + (int(round(fps * 2)) if (seg.get("tail") and not getattr(args, "limit", 0)) else 0)
     start_time = info.get("start_time", 0.0)
 
@@ -456,9 +564,11 @@ def add_arguments(ap: argparse.ArgumentParser) -> argparse.ArgumentParser:
         "--batch",
         type=int,
         default=0,
-        help="一次前向的帧对数（0=自动：4K 用 4，2160p/5K 及以上用 2，其余用 8）",
+        help="一次前向的帧对数（0=自动：按分辨率与显存自动选择）",
     )
-    ap.add_argument("--chunk", type=int, default=32, help="一次搬上 GPU 的帧数")
+    ap.add_argument(
+        "--chunk", type=int, default=0, help="一次搬上 GPU 的帧数（0=自动：4K+ 用 16，其余用 32）"
+    )
     ap.add_argument(
         "--scene-threshold",
         type=float,
@@ -481,19 +591,32 @@ def add_arguments(ap: argparse.ArgumentParser) -> argparse.ArgumentParser:
     ap.add_argument(
         "--encoder",
         choices=list(VFI_ENCODERS),
-        default="libx264",
-        help="段编码器（默认 libx264，也可用 *_videotoolbox / *_nvenc 硬件编码）",
+        default="auto",
+        help="段编码器（默认 auto：NVIDIA=hevc_nvenc，macOS=hevc_videotoolbox，无硬编=libx265）",
     )
-    ap.add_argument("--crf", type=int, default=16, help="libx264/libx265/nvenc 的质量参数（越小画质越高）")
     ap.add_argument(
-        "--preset", default="veryfast", help="编码器预设（如 veryfast/fast/medium 或 nvenc p1~p7）"
+        "--crf",
+        type=int,
+        default=0,
+        help="质量参数 CRF/CQ（0=自动按源码率与分辨率反解；显式正整数优先）",
+    )
+    ap.add_argument(
+        "--bitrate-ratio",
+        type=float,
+        default=1.0,
+        help="自动 CRF/CQ 的目标码率倍率（默认 1.0=与源同档画质；>1 更保守更大）",
+    )
+    ap.add_argument(
+        "--preset",
+        default="auto",
+        help="编码器预设（默认 auto：NVENC 用 p5，软编用 medium）",
     )
     ap.add_argument(
         "--quality",
         "-q",
         type=int,
-        default=75,
-        help="VideoToolbox 编码器质量 1~100（仅 *_videotoolbox 生效，越大越好）",
+        default=0,
+        help="VideoToolbox 编码器质量 1~100（0=自动按源码率推导，越大越好）",
     )
     ap.add_argument("--threads", type=int, default=4)
     ap.add_argument("--limit", type=int, default=0, help="只跑前 N 帧（基准测试用）")
@@ -549,10 +672,11 @@ def run_vfi(args: argparse.Namespace) -> None:
         )
         return
 
+    req_encoder = args.encoder
     mapped_enc = normalize_vfi_encoder(args.encoder)
-    if mapped_enc != args.encoder:
-        print(f"提示：当前平台不支持 {args.encoder}，自动切换为 {mapped_enc}", flush=True)
-        args.encoder = mapped_enc
+    if req_encoder != "auto" and mapped_enc != req_encoder:
+        print(f"提示：当前平台不支持 {req_encoder}，自动切换为 {mapped_enc}", flush=True)
+    args.encoder = mapped_enc
 
     import torch
 
@@ -560,16 +684,52 @@ def run_vfi(args: argparse.Namespace) -> None:
 
     device = resolve_device(args.device)
     dtype = resolve_dtype(args.dtype, device)
+    vram_gb = _cuda_vram_gb(device)
     torch.set_num_threads(args.threads)
     if device.startswith("cuda") and torch.cuda.is_available():
         torch.backends.cudnn.benchmark = args.benchmark
 
     model_path = Path(args.model).expanduser()
-    is_vt = args.encoder.endswith("_videotoolbox")
+    is_vt = is_vt_encoder(args.encoder)
     try:
         info = probe(src, ffprobe, target_fps=args.target_fps)
     except ValueError as exc:
         sys.exit(str(exc))
+
+    # 根据源视频规格（分辨率 / 帧率比 / 源码率）与本机硬件自动解析未显式指定的参数
+    auto_tags: list[str] = []
+    if req_encoder == "auto":
+        auto_tags.append(f"encoder={args.encoder}")
+    req_preset = args.preset
+    args.preset = resolve_vfi_preset(args.preset, args.encoder)
+    if req_preset == "auto" and not is_vt:
+        auto_tags.append(f"preset={args.preset}")
+    req_crf = args.crf
+    eff_crf = resolve_vfi_crf(
+        args.crf,
+        width=info["W"],
+        height=info["H"],
+        src_fps=info["fps"],
+        out_fps=float(info["out_fps_frac"]),
+        src_bitrate=float(info.get("bitrate") or 0.0),
+        encoder=args.encoder,
+        bitrate_ratio=float(getattr(args, "bitrate_ratio", 1.0) or 1.0),
+    )
+    args.crf = eff_crf
+    req_quality = args.quality
+    args.quality = resolve_vfi_quality(args.quality, crf_equiv=eff_crf)
+    if is_vt and req_quality <= 0:
+        auto_tags.append(f"q={args.quality}")
+    elif not is_vt and req_crf <= 0:
+        auto_tags.append(f"{'cq' if is_nvenc_encoder(args.encoder) else 'crf'}={args.crf}")
+    eff_batch = resolve_vfi_batch(args.batch, info["W"], info["H"], vram_gb=vram_gb)
+    eff_chunk = resolve_vfi_chunk(args.chunk, info["W"], info["H"])
+    if args.batch <= 0:
+        auto_tags.append(f"batch={eff_batch}")
+    if args.chunk <= 0:
+        auto_tags.append(f"chunk={eff_chunk}")
+    args.batch = eff_batch
+    args.chunk = eff_chunk
 
     manifest_params = {
         "segment": args.segment,
@@ -594,11 +754,13 @@ def run_vfi(args: argparse.Namespace) -> None:
 
     total = min(args.limit, info["frames"]) if args.limit > 0 else info["frames"]
     cspace = (info.get("color") or {}).get("space") or "auto"
-    eff_batch = resolve_vfi_batch(args.batch, info["W"], info["H"])
+    src_br = float(info.get("bitrate") or 0.0)
+    br_desc = f"，源码率={src_br / 1e6:.2f}Mbps" if src_br > 0 else ""
+    auto_desc = f"；智能选参({', '.join(auto_tags)})" if auto_tags else ""
     print(
         f"源 {info['W']}x{info['H']} {format_rate(info['fps_frac'])}→{format_rate(info['out_fps_frac'])}fps "
-        f"{total} 帧（{total / info['fps']:.1f}s），音频={info['has_audio']}，色彩={cspace}，"
-        f"设备={device}({dtype})，batch={eff_batch}，切镜阈值={args.scene_threshold}",
+        f"{total} 帧（{total / info['fps']:.1f}s{br_desc}），音频={info['has_audio']}，色彩={cspace}，"
+        f"设备={device}({dtype})，编码={args.encoder}，切镜阈值={args.scene_threshold}{auto_desc}",
         flush=True,
     )
 

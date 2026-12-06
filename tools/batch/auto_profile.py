@@ -2,8 +2,8 @@
 """按源片特征自动推荐插帧参数（CRF / batch / chunk / workers），代替手工试错。
 
 用法:
-    uv run --no-sync python tools/batch/auto_profile.py "F:/data/诛仙/S1"            # 只看推荐
-    uv run --no-sync python tools/batch/auto_profile.py "F:/data/诛仙/S1" --ratio 1.0
+    uv run python tools/batch/auto_profile.py "F:/data/诛仙/S1"            # 只看推荐
+    uv run python tools/batch/auto_profile.py "F:/data/诛仙/S1" --ratio 1.0
 
 原理:
   - CRF 不是按绝对码率选，而是按「源片每像素信息量」和「目标码率」定。
@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import math
 import subprocess
 import sys
 from pathlib import Path
@@ -28,11 +27,13 @@ if _SRC_DIR.is_dir() and str(_SRC_DIR) not in sys.path:
     sys.path.insert(0, str(_SRC_DIR))
 
 from mediaboost.media import detect_nvidia_gpu_ids, parse_rate_str  # noqa: E402
-from mediaboost.vfi import resolve_vfi_batch  # noqa: E402
+from mediaboost.vfi import (  # noqa: E402
+    predict_vfi_bitrate,
+    resolve_vfi_batch,
+    resolve_vfi_chunk,
+    resolve_vfi_crf,
+)
 
-B0 = 7.9e6  # 1080p60 在 cq24 下的实测码率（bps）
-PX0 = 1920 * 1080  # 参考像素数
-STEP_RATIO = 1.81  # 每 6 个 cq 档的码率倍数
 TARGET_FPS = 60
 
 
@@ -100,22 +101,26 @@ def probe(path: Path) -> dict | None:
 
 
 def predict_cq(target_bps: float, pixels: int) -> int:
-    if pixels <= 0 or target_bps <= 0:
-        return 24
-    base = B0 * (pixels / PX0)
-    cq = 24 - 6 * math.log(target_bps / base) / math.log(STEP_RATIO)
-    return max(16, min(40, round(cq)))
+    return resolve_vfi_crf(
+        0,
+        width=pixels,
+        height=1,
+        src_fps=float(TARGET_FPS),
+        out_fps=float(TARGET_FPS),
+        src_bitrate=target_bps,
+        encoder="hevc_nvenc",
+    )
 
 
 def predict_bitrate(cq: int, pixels: int) -> float:
-    return B0 * (pixels / PX0) * STEP_RATIO ** ((24 - cq) / 6)
+    return predict_vfi_bitrate(cq, pixels, out_fps=float(TARGET_FPS))
 
 
 def vfi_batch(pixels: int) -> tuple[int, int]:
-    """返回 (batch, chunk)。复用 mediaboost.vfi.resolve_vfi_batch 的分档阈值。"""
+    """返回 (batch, chunk)。复用 mediaboost.vfi 的统一分档逻辑。"""
     batch = resolve_vfi_batch(0, pixels, 1)
-    chunk = 16 if batch <= 4 else 0
-    return batch, chunk
+    chunk = resolve_vfi_chunk(0, pixels, 1)
+    return batch, (chunk if pixels >= 5_000_000 else 0)
 
 
 def gpu_count() -> int:

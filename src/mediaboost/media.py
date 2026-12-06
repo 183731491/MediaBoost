@@ -260,11 +260,12 @@ def atomic_output(dst: Path) -> Iterator[Path]:
 
 
 def probe_video_meta(src: Path, ffprobe: str | None = None) -> dict:
-    """Lightweight probe returning width, height, and fps (all 0 on failure)."""
+    """Lightweight probe returning width, height, fps, duration, and bitrate (0 on failure)."""
+    empty = {"W": 0, "H": 0, "fps": 0.0, "duration": 0.0, "bitrate": 0.0}
     try:
         ffprobe_bin = find_binary("ffprobe", ffprobe, required=False)
         if not ffprobe_bin:
-            return {"W": 0, "H": 0, "fps": 0.0}
+            return empty
         out = subprocess.run(
             [
                 ffprobe_bin,
@@ -273,7 +274,9 @@ def probe_video_meta(src: Path, ffprobe: str | None = None) -> dict:
                 "-select_streams",
                 "v:0",
                 "-show_entries",
-                "stream=width,height,avg_frame_rate,r_frame_rate",
+                "stream=width,height,avg_frame_rate,r_frame_rate,bit_rate",
+                "-show_entries",
+                "format=duration,bit_rate",
                 "-of",
                 "json",
                 str(src),
@@ -284,14 +287,27 @@ def probe_video_meta(src: Path, ffprobe: str | None = None) -> dict:
             errors="replace",
             check=False,
         ).stdout
-        streams = json.loads(out).get("streams", [])
+        data = json.loads(out)
+        streams = data.get("streams", [])
         if not streams:
-            return {"W": 0, "H": 0, "fps": 0.0}
+            return empty
         s = streams[0]
+        fmt = data.get("format") or {}
         fps = parse_rate_str(s.get("avg_frame_rate")) or parse_rate_str(s.get("r_frame_rate"))
-        return {"W": int(s.get("width", 0)), "H": int(s.get("height", 0)), "fps": fps}
+        dur = _parse_float(fmt.get("duration")) or 0.0
+        br = _parse_float(s.get("bit_rate")) or _parse_float(fmt.get("bit_rate")) or 0.0
+        if br <= 0 and dur > 0:
+            with contextlib.suppress(OSError):
+                br = src.stat().st_size * 8.0 / dur
+        return {
+            "W": int(s.get("width", 0)),
+            "H": int(s.get("height", 0)),
+            "fps": fps,
+            "duration": dur,
+            "bitrate": br,
+        }
     except Exception:
-        return {"W": 0, "H": 0, "fps": 0.0}
+        return empty
 
 
 def probe_color(ffprobe: str, path: Path, width: int, height: int) -> dict[str, str | None]:
@@ -662,6 +678,10 @@ def probe_pyav(path: Path, ffprobe: str, *, probe_color_fn=probe_color) -> dict:
         width, height = vs.width, vs.height
         has_audio = any(s.type == "audio" for s in c.streams)
         start_time = float(vs.start_time * vs.time_base) if vs.start_time is not None else 0.0
+        bitrate = float(getattr(vs, "bit_rate", None) or 0) or float(getattr(c, "bit_rate", None) or 0)
+        if bitrate <= 0 and dur > 0:
+            with contextlib.suppress(OSError):
+                bitrate = path.stat().st_size * 8.0 / dur
     color = probe_color_fn(ffprobe, path, width, height)
     return {
         "W": width,
@@ -671,6 +691,7 @@ def probe_pyav(path: Path, ffprobe: str, *, probe_color_fn=probe_color) -> dict:
         "frames": frames,
         "has_audio": has_audio,
         "duration": dur,
+        "bitrate": bitrate,
         "start_time": start_time,
         "color": color,
     }

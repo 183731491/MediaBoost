@@ -195,6 +195,12 @@ def test_cli_subcommands_parse():
     assert ns.target_fps == 60.0
     assert ns.sr_color_fix == "lab"
     assert ns.encoder == "auto"
+    assert ns.vfi_encoder == "auto"
+    assert ns.vfi_preset == "auto"
+    assert ns.vfi_crf == 0
+    assert ns.vfi_batch == 0
+    assert ns.vfi_chunk == 0
+    assert ns.vfi_quality == 0
 
     ns2 = parser.parse_args(
         ["vfi", "--input", "a.mp4", "--out", "b.mp4", "--encoder", "hevc_nvenc", "--target-fps", "59.94"]

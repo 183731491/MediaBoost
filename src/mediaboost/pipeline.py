@@ -415,6 +415,8 @@ def _build_vfi_cmd(
     ]
     if args.target_fps > 0:
         cmd += ["--target-fps", str(args.target_fps)]
+    if getattr(args, "vfi_bitrate_ratio", 1.0) != 1.0:
+        cmd += ["--bitrate-ratio", str(args.vfi_bitrate_ratio)]
     if getattr(args, "rife_scale", 1.0) != 1.0:
         cmd += ["--rife-scale", str(args.rife_scale)]
     if getattr(args, "static_threshold", 1e-4) != 1e-4:
@@ -530,6 +532,10 @@ def run_one_video(
 ) -> bool:
     meta = meta or probe_video_meta(src, args.ffprobe)
     src_fps = meta["fps"]
+    src_dur = float(meta.get("duration") or 0.0)
+    # 短片（不足 1.5 段）且用户未显式指定 --workers 时自动退回 1 worker，避免空分片与多余合片开销
+    if not getattr(args, "workers", 0) and vfi_workers > 1 and 0 < src_dur < args.vfi_segment * 1.5:
+        vfi_workers = 1
     stem = sanitize_name(src.stem, max_len=24)
     stages = resolve_stage_order(args.task, getattr(args, "order", "sr-first"))
 
@@ -726,9 +732,11 @@ def add_arguments(ap: argparse.ArgumentParser) -> argparse.ArgumentParser:
         "--vfi-batch",
         type=int,
         default=0,
-        help="RIFE 单批帧对数（0=自动：4K 用 4，5K 及以上用 2，其余用 8）",
+        help="RIFE 单批帧对数（0=自动按分辨率与显存选择）",
     )
-    ap.add_argument("--vfi-chunk", type=int, default=32)
+    ap.add_argument(
+        "--vfi-chunk", type=int, default=0, help="单次搬上 GPU 的帧数（0=自动：4K+ 用 16，其余用 32）"
+    )
     ap.add_argument(
         "--scene-threshold", type=float, default=0.25, help="切镜检测阈值 0~1（默认 0.25；0 关闭）"
     )
@@ -748,10 +756,35 @@ def add_arguments(ap: argparse.ArgumentParser) -> argparse.ArgumentParser:
     ap.add_argument("--vfi-model", default=None)
     ap.add_argument("--vfi-device", default="auto", help="auto / mps / cuda:0 / cpu")
     ap.add_argument("--vfi-dtype", choices=["auto", "fp16", "fp32"], default="auto")
-    ap.add_argument("--vfi-encoder", choices=list(VFI_ENCODERS), default="libx264")
-    ap.add_argument("--vfi-crf", type=int, default=16)
-    ap.add_argument("--vfi-preset", default="veryfast")
-    ap.add_argument("--vfi-quality", type=int, default=75)
+    ap.add_argument(
+        "--vfi-encoder",
+        choices=list(VFI_ENCODERS),
+        default="auto",
+        help="补帧编码器（默认 auto：NVIDIA=hevc_nvenc，macOS=hevc_videotoolbox，无硬编=libx265）",
+    )
+    ap.add_argument(
+        "--vfi-crf",
+        type=int,
+        default=0,
+        help="补帧质量参数 CRF/CQ（0=自动按源码率与分辨率反解）",
+    )
+    ap.add_argument(
+        "--vfi-bitrate-ratio",
+        type=float,
+        default=1.0,
+        help="自动 CRF/CQ 的目标码率倍率（默认 1.0；>1 更保守更大）",
+    )
+    ap.add_argument(
+        "--vfi-preset",
+        default="auto",
+        help="补帧编码预设（默认 auto：NVENC 用 p5，软编用 medium）",
+    )
+    ap.add_argument(
+        "--vfi-quality",
+        type=int,
+        default=0,
+        help="VideoToolbox 补帧质量 1~100（0=自动按源码率推导）",
+    )
     ap.add_argument("--vfi-threads", type=int, default=4)
     ap.add_argument("--keyframe-align", action=argparse.BooleanOptionalAction, default=True)
     # AI 超分阶段参数（Spandrel 高速 / SeedVR2 精修）

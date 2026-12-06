@@ -20,6 +20,10 @@ from mediaboost.vfi import (
     process_segment,
     resolve_out_fps_fraction,
     resolve_vfi_batch,
+    resolve_vfi_chunk,
+    resolve_vfi_crf,
+    resolve_vfi_preset,
+    resolve_vfi_quality,
 )
 
 
@@ -180,6 +184,102 @@ def test_resolve_vfi_batch_auto_and_explicit():
     assert resolve_vfi_batch(0, 3000, 2000) == 4
     assert resolve_vfi_batch(6, 3840, 2160) == 6
     assert resolve_vfi_batch(2, 1920, 1080) == 2
+    # VRAM-aware caps on smaller GPUs
+    assert resolve_vfi_batch(0, 1920, 1080, vram_gb=24.0) == 8
+    assert resolve_vfi_batch(0, 1920, 1080, vram_gb=12.0) == 4
+    assert resolve_vfi_batch(0, 3840, 1608, vram_gb=12.0) == 2
+    assert resolve_vfi_batch(0, 3840, 2160, vram_gb=8.0) == 1
+
+
+def test_smart_vfi_auto_profile_adapts_to_input_metadata():
+    # Chunk adapts to resolution
+    assert resolve_vfi_chunk(0, 1920, 1080) == 32
+    assert resolve_vfi_chunk(0, 3840, 1608) == 16
+    assert resolve_vfi_chunk(24, 3840, 2160) == 24
+
+    # 1080p 30->60fps @ 2.53 Mbps (e.g. 凡人百世书) -> cq 29
+    assert (
+        resolve_vfi_crf(
+            0,
+            width=1920,
+            height=1080,
+            src_fps=30.0,
+            out_fps=60.0,
+            src_bitrate=2.53e6,
+            encoder="hevc_nvenc",
+        )
+        == 29
+    )
+    # 4K 25->60fps @ 9.01 Mbps (e.g. 沧元图) -> cq 28
+    assert (
+        resolve_vfi_crf(
+            0,
+            width=3840,
+            height=2160,
+            src_fps=25.0,
+            out_fps=60.0,
+            src_bitrate=9.01e6,
+            encoder="hevc_nvenc",
+        )
+        == 28
+    )
+    # High-bitrate Blu-ray clamps to 16; missing bitrate falls back cleanly; explicit wins
+    assert (
+        resolve_vfi_crf(
+            0,
+            width=1920,
+            height=1080,
+            src_fps=24.0,
+            out_fps=48.0,
+            src_bitrate=20.0e6,
+            encoder="hevc_nvenc",
+        )
+        == 16
+    )
+    assert (
+        resolve_vfi_crf(
+            0,
+            width=1920,
+            height=1080,
+            src_fps=30.0,
+            out_fps=60.0,
+            src_bitrate=0.0,
+            encoder="hevc_nvenc",
+        )
+        == 24
+    )
+    assert (
+        resolve_vfi_crf(
+            0,
+            width=1920,
+            height=1080,
+            src_fps=30.0,
+            out_fps=60.0,
+            src_bitrate=0.0,
+            encoder="libx264",
+        )
+        == 20
+    )
+    assert (
+        resolve_vfi_crf(
+            18,
+            width=1920,
+            height=1080,
+            src_fps=30.0,
+            out_fps=60.0,
+            src_bitrate=2.53e6,
+            encoder="hevc_nvenc",
+        )
+        == 18
+    )
+
+    # Preset & VideoToolbox quality auto-resolution
+    assert resolve_vfi_preset("auto", "hevc_nvenc") == "p5"
+    assert resolve_vfi_preset("auto", "libx265") == "medium"
+    assert resolve_vfi_preset("p3", "hevc_nvenc") == "p3"
+    assert resolve_vfi_quality(0, crf_equiv=16) == 80
+    assert resolve_vfi_quality(0, crf_equiv=29) == 64
+    assert resolve_vfi_quality(72, crf_equiv=29) == 72
 
 
 def test_vfi_process_segment_surfaces_ffmpeg_stderr_on_pipe_failure(monkeypatch, tmp_path: Path):
