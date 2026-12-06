@@ -9,7 +9,6 @@ import json
 import logging
 import os
 import re
-import shutil
 import signal
 import subprocess
 import sys
@@ -28,7 +27,7 @@ from mediaboost.config import (
     resolve_vfi_python,
     sanitize_name,
 )
-from mediaboost.media import probe_video_meta
+from mediaboost.media import detect_nvidia_gpu_ids, probe_video_meta
 from mediaboost.upscale import COLOR_FIX_CHOICES, ENGINE_CHOICES, compute_output_dims
 from mediaboost.vfi import VFI_ENCODERS
 
@@ -41,32 +40,49 @@ _FPS_PATTERN = re.compile(r"(?<![A-Za-z0-9])\d+(?:\.\d+)?fps(?![A-Za-z0-9])", fl
 def default_workers() -> int:
     if sys.platform == "darwin":
         return 1
-    nvidia_smi = shutil.which("nvidia-smi")
-    if not nvidia_smi:
-        return 1
-    try:
-        out = subprocess.run(
-            [nvidia_smi, "--query-gpu=index", "--format=csv,noheader"],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=5,
-            check=False,
-        ).stdout
-        return max(1, min(2, len([x for x in out.splitlines() if x.strip()])))
-    except Exception:
-        return 1
+    return max(1, min(2, len(detect_nvidia_gpu_ids())))
 
 
 def natural_sort_key(path: Path) -> list:
     return [int(tok) if tok.isdigit() else tok.lower() for tok in re.split(r"(\d+)", path.name)]
 
 
+def _manifest_matches_src(job_dir: Path, src: Path) -> bool:
+    accepted = {str(src)}
+    with contextlib.suppress(OSError):
+        accepted.add(str(src.resolve()))
+    for rel in (
+        ("vfi", "shard0", "manifest.json"),
+        ("vfi", "manifest.json"),
+        ("upscale", "shard0", "manifest.json"),
+        ("upscale", "manifest.json"),
+    ):
+        mf = job_dir.joinpath(*rel)
+        if not mf.exists():
+            continue
+        try:
+            if json.loads(mf.read_text(encoding="utf-8")).get("src") in accepted:
+                return True
+        except (OSError, json.JSONDecodeError):
+            continue
+    return False
+
+
 def make_job_workdir(work_root: Path, src: Path) -> Path:
     """Create a cross-platform collision-resistant job workdir using sanitized prefix + MD5 hash."""
-    h = hashlib.md5(src.name.encode("utf-8")).hexdigest()[:6]
     prefix = sanitize_name(src.stem, max_len=16, fallback="job")
+    legacy_h = hashlib.md5(src.name.encode("utf-8")).hexdigest()[:6]
+    parent_name = src.parent.name
+    if not parent_name:
+        return work_root / f"{prefix}_{legacy_h}"
+
+    # Preserve resume compatibility with existing pre-fix checkpoints for the exact same source file.
+    legacy_dir = work_root / f"{prefix}_{legacy_h}"
+    if legacy_dir.is_dir() and _manifest_matches_src(legacy_dir, src):
+        return legacy_dir
+
+    key = f"{parent_name}/{src.name}"
+    h = hashlib.md5(key.encode("utf-8")).hexdigest()[:6]
     return work_root / f"{prefix}_{h}"
 
 
@@ -201,6 +217,7 @@ def run_stage(
     workdir: Path,
     dry: bool,
     bind_cuda: bool = False,
+    cuda_gpu_ids: Sequence[str] | None = None,
 ) -> bool:
     """Run one stage: live streaming when workers=1, sharded parallel processes when workers>1."""
     logger.info("\n===== %s =====", title)
@@ -213,6 +230,11 @@ def run_stage(
             return True
         rc = _stream_subprocess(cmd, env=_subprocess_env(), log=workdir / "stage.log")
         return rc == 0
+
+    gpu_ids = (
+        list(cuda_gpu_ids) if cuda_gpu_ids is not None else (detect_nvidia_gpu_ids() if bind_cuda else [])
+    )
+    effective_bind = bind_cuda and bool(gpu_ids)
 
     logs: list[Path] = []
     procs: list[subprocess.Popen] = []
@@ -229,9 +251,10 @@ def run_stage(
                     "--workdir",
                     str(shard_dir),
                 ]
-                extra_env = {"CUDA_VISIBLE_DEVICES": str(k)} if bind_cuda else None
-                if bind_cuda:
-                    logger.info("$ CUDA_VISIBLE_DEVICES=%d %s", k, " ".join(cmd))
+                gpu_id = gpu_ids[k % len(gpu_ids)] if effective_bind else None
+                extra_env = {"CUDA_VISIBLE_DEVICES": gpu_id} if gpu_id is not None else None
+                if gpu_id is not None:
+                    logger.info("$ CUDA_VISIBLE_DEVICES=%s %s", gpu_id, " ".join(cmd))
                 else:
                     logger.info("$ %s", " ".join(cmd))
                 if dry:
@@ -392,6 +415,10 @@ def _build_vfi_cmd(
     ]
     if args.target_fps > 0:
         cmd += ["--target-fps", str(args.target_fps)]
+    if getattr(args, "rife_scale", 1.0) != 1.0:
+        cmd += ["--rife-scale", str(args.rife_scale)]
+    if getattr(args, "static_threshold", 1e-4) != 1e-4:
+        cmd += ["--static-threshold", str(args.static_threshold)]
     if not args.keyframe_align:
         cmd.append("--no-keyframe-align")
     if args.vfi_model:
@@ -705,6 +732,19 @@ def add_arguments(ap: argparse.ArgumentParser) -> argparse.ArgumentParser:
     ap.add_argument(
         "--scene-threshold", type=float, default=0.25, help="切镜检测阈值 0~1（默认 0.25；0 关闭）"
     )
+    ap.add_argument(
+        "--static-threshold",
+        type=float,
+        default=1e-4,
+        help="静止帧复用阈值（默认 1e-4；0 关闭）",
+    )
+    ap.add_argument(
+        "--rife-scale",
+        type=float,
+        choices=[0.25, 0.5, 1.0],
+        default=1.0,
+        help="RIFE 光流尺度（默认 1.0；4K 大运动可设 0.5 提速）",
+    )
     ap.add_argument("--vfi-model", default=None)
     ap.add_argument("--vfi-device", default="auto", help="auto / mps / cuda:0 / cpu")
     ap.add_argument("--vfi-dtype", choices=["auto", "fp16", "fp32"], default="auto")
@@ -735,7 +775,9 @@ def add_arguments(ap: argparse.ArgumentParser) -> argparse.ArgumentParser:
     ap.add_argument(
         "--comfy-dir", default=None, help="ComfyUI 安装根目录（也可通过 MEDIABOOST_COMFY_DIR 指定）"
     )
-    ap.add_argument("--comfy-py", default=None, help="ComfyUI Python 路径（也可通过 MEDIABOOST_COMFY_PY 指定）")
+    ap.add_argument(
+        "--comfy-py", default=None, help="ComfyUI Python 路径（也可通过 MEDIABOOST_COMFY_PY 指定）"
+    )
     ap.add_argument("--sr-segment-frames", type=int, default=41, help="SeedVR2 每段帧数（4n+1，默认 41）")
     ap.add_argument("--sr-overlap", type=int, default=4, help="SeedVR2 段前预热重叠帧数（默认 4）")
     ap.add_argument("--sr-chunk-frames", type=int, default=0, help="SeedVR2 显存时间分块帧数（0=自动）")
@@ -803,13 +845,13 @@ def run_pipeline(args: argparse.Namespace) -> None:
 
     vfi_workers = args.workers or default_workers()
     up_workers = args.upscale_workers or vfi_workers
-    bind_cuda = sys.platform != "darwin"
+    bind_cuda = sys.platform != "darwin" and bool(detect_nvidia_gpu_ids())
     rife_py = resolve_vfi_python() if args.task in ("vfi", "both") else None
     if args.task in ("upscale", "both"):
         if args.sr_engine == "seedvr2":
             comfy_py = resolve_comfy_python(default_comfy_dir(args.comfy_dir), args.comfy_py)
         else:
-            comfy_py = rife_py or resolve_vfi_python()
+            comfy_py = resolve_vfi_python(extra_pkgs=("spandrel",))
     else:
         comfy_py = None
 

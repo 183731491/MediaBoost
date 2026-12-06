@@ -105,6 +105,52 @@ def test_segment_encode_cmd_bt709_pc_range_and_nvenc(tmp_path: Path):
     assert "-cq" in cmd_nv and "18" in cmd_nv
     assert "-preset" in cmd_nv and "p2" in cmd_nv
 
+    args_x264_auto = Namespace(encoder="libx264", quality=75, crf=18, preset="auto")
+    cmd_x264 = _segment_encode_cmd("ffmpeg", info, tmp_path / "out_x264.mp4", args_x264_auto)
+    assert cmd_x264[cmd_x264.index("-preset") + 1] == "medium"
+
+
+def test_vfi_probe_handles_missing_container_and_stream_duration(monkeypatch, tmp_path: Path):
+    import types
+
+    import mediaboost.vfi as vfi_mod
+
+    class FakeStream:
+        type = "video"
+        average_rate = Fraction(24, 1)
+        guessed_rate = Fraction(24, 1)
+        duration = None
+        time_base = Fraction(1, 1000)
+        frames = 240
+        width = 1280
+        height = 720
+        start_time = None
+
+    class FakeStreams:
+        def __init__(self, stream):
+            self.video = [stream]
+
+        def __iter__(self):
+            return iter(self.video)
+
+    class FakeContainer:
+        duration = None
+        streams = FakeStreams(FakeStream())
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            return False
+
+    fake_av = types.SimpleNamespace(time_base=1_000_000, open=lambda *_a, **_kw: FakeContainer())
+    monkeypatch.setitem(sys.modules, "av", fake_av)
+    monkeypatch.setattr(vfi_mod, "probe_color", lambda *_a, **_kw: {"space": "bt709"})
+
+    info = probe(tmp_path / "nodur.mkv", "ffprobe")
+    assert info["frames"] == 240
+    assert info["duration"] == pytest.approx(10.0)
+
 
 def test_mark_eof_remaining_marks_following_pending_segments():
     segs = [
@@ -279,3 +325,58 @@ def test_vfi_process_segment_and_nonzero_start_time_e2e(tmp_path: Path):
     assert (w25_0, w25_1) == (13, 15)
     assert w25_0 + w25_1 == 28
     assert out25_0.exists() and out25_1.exists()
+
+
+def test_vfi_static_frame_skip_bypasses_model_inference(monkeypatch, tmp_path: Path):
+    np = pytest.importorskip("numpy")
+    torch = pytest.importorskip("torch")
+    import mediaboost.vfi as vfi_mod
+
+    identical = [np.full((64, 64, 3), 42, dtype=np.uint8) for _ in range(4)]
+    monkeypatch.setattr(vfi_mod, "decode_from", lambda *_a, **_kw: iter(identical))
+    out_raw = tmp_path / "static.raw"
+    monkeypatch.setattr(
+        vfi_mod,
+        "_segment_encode_cmd",
+        lambda *_a, **_kw: [
+            sys.executable,
+            "-c",
+            f"import pathlib, sys; pathlib.Path({str(out_raw)!r}).write_bytes(sys.stdin.buffer.read())",
+        ],
+    )
+
+    class FailIfCalledModel:
+        pad_align = 64
+
+        def encode(self, _x):
+            raise AssertionError("model.encode should not run on identical static frames")
+
+        def __call__(self, *_a, **_kw):
+            raise AssertionError("model forward should not run on identical static frames")
+
+    info = {
+        "W": 64,
+        "H": 64,
+        "fps": 10.0,
+        "fps_frac": Fraction(10, 1),
+        "out_fps_frac": Fraction(20, 1),
+        "start_time": 0.0,
+        "color": {},
+    }
+    args = Namespace(
+        chunk=8,
+        batch=2,
+        scene_threshold=0.25,
+        static_threshold=1e-4,
+        encoder="libx264",
+        crf=23,
+        preset="ultrafast",
+        quality=75,
+        limit=4,
+    )
+    seg = {"i": 0, "a": 0, "b": 3, "n": 4}
+    written, decoded, cuts = process_segment(
+        FailIfCalledModel(), tmp_path / "in.mp4", out_raw, seg, info, args, "ffmpeg", "cpu", torch.float32
+    )
+    assert (written, decoded, cuts) == (7, 4, 0)
+    assert out_raw.stat().st_size == 7 * 64 * 64 * 3

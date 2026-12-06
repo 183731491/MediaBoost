@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -45,6 +46,45 @@ def is_segment_ready(seg: dict[str, Any]) -> bool:
         return False
     p = Path(out)
     return p.exists() and p.stat().st_size > 0
+
+
+def mark_eof_remaining(selected: Sequence[dict[str, Any]], after_index: int) -> None:
+    """Mark segments after an early-EOF segment as skipped_eof so merge does not stall."""
+    for seg in selected:
+        if seg["i"] > after_index and seg.get("status") != "done":
+            seg["status"] = "skipped_eof"
+
+
+def cleanup_segment_files(
+    segments: Iterable[dict[str, Any]],
+    *,
+    parts: Iterable[Path] = (),
+    keep_out: Path | None = None,
+) -> None:
+    """Remove temporary segment and intermediate shard part files, preserving keep_out."""
+    keep_resolved: Path | None = None
+    if keep_out is not None:
+        with contextlib.suppress(OSError):
+            keep_resolved = keep_out.resolve()
+
+    for seg in segments:
+        out = seg.get("out")
+        if not out:
+            continue
+        p = Path(out)
+        if p.exists():
+            with contextlib.suppress(OSError):
+                p.unlink()
+
+    for part in parts:
+        if not part.exists():
+            continue
+        if keep_resolved is not None:
+            with contextlib.suppress(OSError):
+                if part.resolve() == keep_resolved:
+                    continue
+        with contextlib.suppress(OSError):
+            part.unlink()
 
 
 def _normalize_src(src: Path) -> str:

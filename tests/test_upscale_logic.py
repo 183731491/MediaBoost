@@ -70,10 +70,19 @@ def test_normalize_encoder_cross_platform():
 
 
 def test_compute_output_dims_preserves_aspect_ratio():
+    import pytest
+
     assert compute_output_dims(1920, 1080, 2.0) == (3840, 2160)
     assert compute_output_dims(1280, 720, 2.0) == (2560, 1440)
     assert compute_output_dims(1920, 1080, 2.0, width=2560, height=0) == (2560, 1440)
     assert compute_output_dims(1920, 1080, 2.0, width=0, height=720) == (1280, 720)
+    # Explicit odd width/height must still align to even dimensions for yuv420p encoders
+    assert compute_output_dims(1920, 1080, 2.0, width=1921, height=1081) == (1920, 1080)
+    assert compute_output_dims(1920, 1080, 2.0, width=1281, height=0)[0] % 2 == 0
+    with pytest.raises(ValueError):
+        compute_output_dims(1920, 1080, 0.0)
+    with pytest.raises(ValueError):
+        compute_output_dims(0, 1080, 2.0, width=1920, height=0)
 
 
 def test_segment_encode_cmd_macos_windows_and_software(tmp_path: Path):

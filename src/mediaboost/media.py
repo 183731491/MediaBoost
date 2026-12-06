@@ -6,7 +6,9 @@ import contextlib
 import json
 import math
 import os
+import shutil
 import subprocess
+import sys
 import threading
 from collections.abc import Iterator, Sequence
 from fractions import Fraction
@@ -480,24 +482,280 @@ def concat_videos(
     run_ffmpeg(cmd, error_msg="拼接失败")
 
 
+_FASTSTART_EXTS: frozenset[str] = frozenset({".mp4", ".m4v", ".mov"})
+
+LEGACY_ENCODER_MAP: dict[str, str] = {
+    "hevc_nvenc": "hevc_videotoolbox",
+    "h264_nvenc": "h264_videotoolbox",
+}
+
+NVENC_PRESET_MAP: dict[str, str] = {
+    "auto": "p4",
+    "ultrafast": "p1",
+    "superfast": "p1",
+    "veryfast": "p2",
+    "faster": "p2",
+    "fast": "p3",
+    "medium": "p4",
+    "slow": "p5",
+    "slower": "p6",
+    "veryslow": "p7",
+}
+
+
+def is_vt_encoder(encoder: str) -> bool:
+    return encoder.endswith("_videotoolbox")
+
+
+def is_nvenc_encoder(encoder: str) -> bool:
+    return encoder.endswith("_nvenc")
+
+
+def detect_nvidia_gpu_ids() -> list[str]:
+    """Return available NVIDIA GPU IDs (respecting CUDA_VISIBLE_DEVICES when set)."""
+    if sys.platform == "darwin":
+        return []
+    vis = os.environ.get("CUDA_VISIBLE_DEVICES")
+    if vis is not None:
+        return [tok.strip() for tok in vis.split(",") if tok.strip() and tok.strip() != "-1"]
+    nvidia_smi = shutil.which("nvidia-smi")
+    if not nvidia_smi:
+        return []
+    try:
+        r = subprocess.run(
+            [nvidia_smi, "--query-gpu=index", "--format=csv,noheader"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=5,
+            check=False,
+        )
+        if r.returncode != 0:
+            return []
+        return [line.strip() for line in r.stdout.splitlines() if line.strip()]
+    except Exception:
+        return []
+
+
+def has_nvidia_gpu() -> bool:
+    return bool(detect_nvidia_gpu_ids())
+
+
+def normalize_encoder(
+    encoder: str,
+    *,
+    platform: str | None = None,
+    nvenc_available: bool | None = None,
+) -> str:
+    """Resolve and normalize video encoder across macOS, Windows, and Linux."""
+    plat = platform or sys.platform
+    if encoder == "auto":
+        if plat == "darwin":
+            return "hevc_videotoolbox"
+        use_nvenc = has_nvidia_gpu() if nvenc_available is None else nvenc_available
+        return "hevc_nvenc" if use_nvenc else "libx265"
+
+    if plat == "darwin" and encoder in LEGACY_ENCODER_MAP:
+        return LEGACY_ENCODER_MAP[encoder]
+
+    if plat != "darwin" and encoder in ("hevc_videotoolbox", "h264_videotoolbox"):
+        use_nvenc = has_nvidia_gpu() if nvenc_available is None else nvenc_available
+        if encoder == "hevc_videotoolbox":
+            return "hevc_nvenc" if use_nvenc else "libx265"
+        return "h264_nvenc" if use_nvenc else "libx264"
+
+    return encoder
+
+
+def build_segment_encode_cmd(
+    ffmpeg: str,
+    width: int,
+    height: int,
+    fps_frac: Fraction,
+    color: dict[str, str | None] | None,
+    dst: Path,
+    *,
+    encoder: str,
+    crf: int,
+    preset: str,
+    quality: int,
+    vt_prio_speed: bool = False,
+) -> list[str]:
+    """Build FFmpeg command to encode piped raw RGB24 frames with color metadata passthrough."""
+    rate_str = format_rate(fps_frac)
+    color = color or {}
+
+    cmd = [
+        ffmpeg,
+        "-y",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-f",
+        "rawvideo",
+        "-pix_fmt",
+        "rgb24",
+        "-s",
+        f"{width}x{height}",
+        "-r",
+        rate_str,
+        "-i",
+        "-",
+    ]
+
+    cspace = color.get("space")
+    out_range = "pc" if color.get("range") == "pc" else "tv"
+    if cspace in ("bt709", "bt470bg", "smpte170m", "bt2020nc"):
+        vf = f"scale=out_color_matrix={cspace}:out_range={out_range},format=yuv420p"
+        cmd += ["-vf", vf]
+
+    cmd += ["-c:v", encoder]
+    if is_vt_encoder(encoder):
+        cmd += ["-q:v", str(quality), "-pix_fmt", "yuv420p"]
+        if vt_prio_speed and preset in ("fast", "ultrafast", "p1"):
+            cmd += ["-prio_speed", "true"]
+        if encoder == "hevc_videotoolbox":
+            cmd += ["-tag:v", "hvc1", "-profile:v", "main"]
+    elif is_nvenc_encoder(encoder):
+        nv_preset = NVENC_PRESET_MAP.get(preset, preset)
+        cmd += ["-preset", nv_preset, "-rc", "vbr", "-cq", str(crf), "-b:v", "0", "-pix_fmt", "yuv420p"]
+        if encoder == "hevc_nvenc":
+            cmd += ["-tag:v", "hvc1"]
+    else:
+        sw_preset = "medium" if preset == "auto" else preset
+        cmd += ["-preset", sw_preset, "-crf", str(crf), "-pix_fmt", "yuv420p"]
+        if encoder == "libx265":
+            cmd += ["-tag:v", "hvc1"]
+
+    if cspace:
+        cmd += ["-colorspace", cspace]
+    if color.get("primaries"):
+        cmd += ["-color_primaries", color["primaries"]]
+    if color.get("trc"):
+        cmd += ["-color_trc", color["trc"]]
+    if color.get("range") or cspace in ("bt709", "bt470bg", "smpte170m", "bt2020nc"):
+        cmd += ["-color_range", out_range]
+
+    cmd.append(str(dst))
+    return cmd
+
+
+def probe_pyav(path: Path, ffprobe: str, *, probe_color_fn=probe_color) -> dict:
+    """Fast probe via PyAV preserving exact Fraction fps, start_time, and color metadata."""
+    import av
+
+    with av.open(str(path)) as c:
+        vs = c.streams.video[0]
+        fps_frac = normalize_fps_fraction(vs.average_rate or vs.guessed_rate)
+        fps = float(fps_frac)
+        dur = (
+            float(c.duration / av.time_base)
+            if c.duration
+            else (float(vs.duration * vs.time_base) if vs.duration else 0.0)
+        )
+        frames = int(vs.frames or 0)
+        if frames <= 1 and dur > 0:
+            frames = int(round(dur * fps))
+        if dur <= 0 and frames > 0:
+            dur = frames / fps
+        width, height = vs.width, vs.height
+        has_audio = any(s.type == "audio" for s in c.streams)
+        start_time = float(vs.start_time * vs.time_base) if vs.start_time is not None else 0.0
+    color = probe_color_fn(ffprobe, path, width, height)
+    return {
+        "W": width,
+        "H": height,
+        "fps": fps,
+        "fps_frac": fps_frac,
+        "frames": frames,
+        "has_audio": has_audio,
+        "duration": dur,
+        "start_time": start_time,
+        "color": color,
+    }
+
+
+def decode_from(
+    path: Path,
+    first_index: int,
+    fps: float,
+    count: int,
+    *,
+    start_time: float | None = None,
+):
+    """Decode up to count RGB24 frames starting at first_index (start_time-aware seek + fallback)."""
+    import av
+
+    def _run_decode(do_seek: bool):
+        with av.open(str(path)) as c:
+            vs = c.streams.video[0]
+            vs.thread_type = "AUTO"
+            tb = float(vs.time_base)
+            base_sec = (
+                start_time
+                if start_time is not None
+                else (float(vs.start_time * vs.time_base) if vs.start_time is not None else 0.0)
+            )
+            dur_sec = (
+                float(c.duration / av.time_base)
+                if c.duration
+                else (float(vs.duration * vs.time_base) if vs.duration else 0.0)
+            )
+            rel_start = first_index / fps
+            target_sec = base_sec + rel_start
+            if do_seek and rel_start > 0.5:
+                with contextlib.suppress(Exception):
+                    c.seek(int(round(target_sec / tb)), stream=vs, backward=True)
+            tol = 0.5 / fps
+            yielded = 0
+            seen_any = False
+            for packet in c.demux(vs):
+                try:
+                    decoded_frames = packet.decode()
+                except av.InvalidDataError:
+                    continue
+                for frame in decoded_frames:
+                    seen_any = True
+                    if frame.pts is not None and frame.pts * tb < target_sec - tol:
+                        continue
+                    yield frame.to_ndarray(format="rgb24")
+                    yielded += 1
+                    if yielded >= count:
+                        return
+            if do_seek and not seen_any and dur_sec > 0 and rel_start < dur_sec - 0.1:
+                # Some unindexed containers (e.g. short MPEG-TS) seek straight to EOF; fall back cleanly.
+                yield None
+
+    want_seek = (first_index / fps) > 0.5
+    need_fallback = False
+    for item in _run_decode(do_seek=want_seek):
+        if item is None:
+            need_fallback = True
+            break
+        yield item
+    if need_fallback:
+        for item in _run_decode(do_seek=False):
+            if item is not None:
+                yield item
+
+
 def remux_faststart(video: Path, out: Path, ffmpeg: str) -> None:
-    run_ffmpeg(
-        [
-            ffmpeg,
-            "-y",
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-i",
-            str(video),
-            "-c",
-            "copy",
-            "-movflags",
-            "+faststart",
-            str(out),
-        ],
-        error_msg="封装 faststart 失败",
-    )
+    cmd = [
+        ffmpeg,
+        "-y",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-i",
+        str(video),
+        "-c",
+        "copy",
+    ]
+    if out.suffix.lower() in _FASTSTART_EXTS:
+        cmd += ["-movflags", "+faststart"]
+    cmd.append(str(out))
+    run_ffmpeg(cmd, error_msg="封装 faststart 失败")
 
 
 def mux_audio(
@@ -512,6 +770,7 @@ def mux_audio(
 ) -> None:
     """Mux audio from src onto video: lossless copy for full video, trimmed AAC for clips."""
     if copy_audio and start <= 0 and dur is None:
+        is_mkv = out.suffix.lower() == ".mkv"
         cmd = [
             ffmpeg,
             "-y",
@@ -526,14 +785,15 @@ def mux_audio(
             "1:v",
             "-map",
             "0:a?",
-            "-c:v",
-            "copy",
-            "-c:a",
-            "copy",
-            "-movflags",
-            "+faststart",
-            str(out),
         ]
+        if is_mkv:
+            cmd += ["-map", "0:s?", "-map_chapters", "0"]
+        cmd += ["-c:v", "copy", "-c:a", "copy"]
+        if is_mkv:
+            cmd += ["-c:s", "copy"]
+        if out.suffix.lower() in _FASTSTART_EXTS:
+            cmd += ["-movflags", "+faststart"]
+        cmd.append(str(out))
     else:
         cmd = [ffmpeg, "-y", "-hide_banner", "-loglevel", "error"]
         if start > 0:
@@ -559,7 +819,7 @@ def mux_audio(
             "192k",
             "-shortest",
         ]
-        if out.suffix.lower() in (".mp4", ".m4v", ".mov"):
+        if out.suffix.lower() in _FASTSTART_EXTS:
             cmd += ["-movflags", "+faststart"]
         cmd.append(str(out))
     run_ffmpeg(cmd, error_msg="音轨合并失败")

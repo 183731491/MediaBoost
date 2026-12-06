@@ -10,6 +10,7 @@ import shutil
 import signal
 import subprocess
 import sys
+from collections.abc import Sequence
 from pathlib import Path
 
 VIDEO_EXTS: frozenset[str] = frozenset({".mp4", ".mkv", ".mov", ".avi", ".webm", ".ts", ".m4v"})
@@ -228,9 +229,7 @@ def default_upscale_model(comfy_dir: Path | None = None) -> Path:
     return roots[0] / "upscale_models" / preferred_names[0]
 
 
-def _has_comfy_deps(py: Path, comfy_dir: Path | None) -> bool:
-    if not py.exists():
-        return False
+def _site_package_dirs(py: Path) -> list[Path]:
     env_root = py.parent.parent
     site_dirs: list[Path] = []
     win_site = env_root / "Lib" / "site-packages"
@@ -239,26 +238,45 @@ def _has_comfy_deps(py: Path, comfy_dir: Path | None) -> bool:
     posix_lib = env_root / "lib"
     if posix_lib.is_dir():
         site_dirs.extend(p for p in posix_lib.glob("python*/site-packages") if p.is_dir())
+    return site_dirs
 
-    required_pkgs = ("torch", "torchvision", "av", "safetensors")
-    if comfy_dir is not None and (comfy_dir / "comfy" / "sd.py").exists():
-        for site in site_dirs:
+
+def _has_python_packages(
+    py: Path,
+    required_pkgs: Sequence[str],
+    *,
+    comfy_dir: Path | None = None,
+    timeout: int = 15,
+) -> bool:
+    if not py.exists():
+        return False
+
+    comfy_ok = comfy_dir is None or (comfy_dir / "comfy" / "sd.py").exists()
+    if comfy_ok:
+        for site in _site_package_dirs(py):
             if all((site / pkg).exists() for pkg in required_pkgs):
                 return True
 
-    check_code = "import torch, torchvision, av, safetensors"
+    imports = ", ".join(required_pkgs)
+    check_code = f"import {imports}"
     if comfy_dir is not None:
         check_code = f"import sys; sys.path.insert(0, {str(comfy_dir)!r}); {check_code}; import comfy.sd"
     try:
         r = subprocess.run(
             [str(py), "-c", check_code],
             capture_output=True,
-            timeout=20,
+            timeout=timeout,
             check=False,
         )
         return r.returncode == 0
     except Exception:
         return False
+
+
+def _has_comfy_deps(py: Path, comfy_dir: Path | None) -> bool:
+    return _has_python_packages(
+        py, ("torch", "torchvision", "av", "safetensors"), comfy_dir=comfy_dir, timeout=20
+    )
 
 
 def resolve_comfy_python(comfy_dir: Path | None = None, explicit: str | None = None) -> str:
@@ -356,39 +374,13 @@ def find_binary(
     return None
 
 
-def _has_vfi_deps(py: Path) -> bool:
-    if not py.exists():
-        return False
-
-    # Fast check for POSIX (.venv/lib/pythonX.Y/site-packages) and Windows (.venv/Lib/site-packages)
-    env_root = py.parent.parent
-    site_dirs: list[Path] = []
-    win_site = env_root / "Lib" / "site-packages"
-    if win_site.is_dir():
-        site_dirs.append(win_site)
-    posix_lib = env_root / "lib"
-    if posix_lib.is_dir():
-        site_dirs.extend(p for p in posix_lib.glob("python*/site-packages") if p.is_dir())
-
-    required_pkgs = ("torch", "av", "safetensors", "numpy")
-    for site in site_dirs:
-        if all((site / pkg).exists() for pkg in required_pkgs):
-            return True
-
-    try:
-        r = subprocess.run(
-            [str(py), "-c", "import torch, av, safetensors, numpy"],
-            capture_output=True,
-            timeout=15,
-            check=False,
-        )
-        return r.returncode == 0
-    except Exception:
-        return False
+def _has_vfi_deps(py: Path, extra_pkgs: Sequence[str] = ()) -> bool:
+    pkgs = tuple(dict.fromkeys(("torch", "av", "safetensors", "numpy", *extra_pkgs)))
+    return _has_python_packages(py, pkgs, timeout=15)
 
 
-def resolve_vfi_python() -> str:
-    """Find a Python interpreter with torch, av, safetensors, and numpy installed."""
+def resolve_vfi_python(*, extra_pkgs: Sequence[str] = ()) -> str:
+    """Find a Python interpreter with torch, av, safetensors, numpy (and optional extra_pkgs) installed."""
     candidates: list[Path] = []
     for env_key in ("MEDIABOOST_PY", "COMFYCLI_PY", "COMFY_PY"):
         val = os.environ.get(env_key)
@@ -424,11 +416,12 @@ def resolve_vfi_python() -> str:
         if key in seen:
             continue
         seen.add(key)
-        if _has_vfi_deps(cand):
+        if _has_vfi_deps(cand, extra_pkgs=extra_pkgs):
             return key
 
+    pkg_list = "、".join(("torch", "av", "safetensors", "numpy", *extra_pkgs))
     sys.exit(
-        "找不到同时包含 torch、av、safetensors、numpy 的 Python 环境。\n"
+        f"找不到同时包含 {pkg_list} 的 Python 环境。\n"
         "请运行 `uv sync --extra vfi` 创建本地环境，或设置环境变量 MEDIABOOST_PY 指向含依赖的 Python 可执行文件。"
     )
 

@@ -11,6 +11,7 @@ from mediaboost.pipeline import (
     natural_sort_key,
     plan_batch_queue,
     resolve_stage_order,
+    run_stage,
 )
 
 
@@ -70,6 +71,79 @@ def test_make_job_workdir_avoids_long_prefix_collisions(tmp_path: Path):
     assert wb.parent == tmp_path
 
 
+def test_make_job_workdir_isolates_same_filename_across_seasons_and_reuses_legacy(tmp_path: Path):
+    import hashlib
+    import json
+
+    s1 = tmp_path / "S1" / "01.mkv"
+    s3 = tmp_path / "S3" / "01.mkv"
+    s1.parent.mkdir(parents=True)
+    s3.parent.mkdir(parents=True)
+    s1.write_bytes(b"a")
+    s3.write_bytes(b"b")
+    work_root = tmp_path / "work"
+
+    w1 = make_job_workdir(work_root, s1)
+    w3 = make_job_workdir(work_root, s3)
+    assert w1 != w3
+
+    # Pre-existing legacy workdir (hashed only by src.name) with matching manifest should still resume
+    legacy_h = hashlib.md5(s1.name.encode("utf-8")).hexdigest()[:6]
+    legacy_dir = work_root / f"01_{legacy_h}"
+    mf = legacy_dir / "vfi" / "shard0" / "manifest.json"
+    mf.parent.mkdir(parents=True)
+    mf.write_text(json.dumps({"src": str(s1.resolve())}), encoding="utf-8")
+    assert make_job_workdir(work_root, s1) == legacy_dir
+    # Different season must NOT reuse S1's legacy checkpoint dir
+    assert make_job_workdir(work_root, s3) != legacy_dir
+
+
+def test_run_stage_wraps_cuda_visible_devices_to_available_gpus(monkeypatch, tmp_path: Path):
+    import subprocess
+
+    import mediaboost.pipeline as pipe_mod
+
+    seen_envs: list[str | None] = []
+
+    class FakeProc:
+        def __init__(self, _cmd, **kwargs):
+            seen_envs.append((kwargs.get("env") or {}).get("CUDA_VISIBLE_DEVICES"))
+
+        def poll(self):
+            return 0
+
+        def wait(self, timeout=None):
+            return 0
+
+    monkeypatch.setattr(subprocess, "Popen", FakeProc)
+    monkeypatch.setattr(pipe_mod, "detect_nvidia_gpu_ids", lambda: ["0"])
+    ok = run_stage(
+        "test",
+        ["python", "-m", "mediaboost.vfi"],
+        tmp_path / "out.mp4",
+        workers=2,
+        workdir=tmp_path / "w1",
+        dry=False,
+        bind_cuda=True,
+    )
+    assert ok is True
+    assert seen_envs == ["0", "0"]
+
+    seen_envs.clear()
+    ok2 = run_stage(
+        "test",
+        ["python", "-m", "mediaboost.vfi"],
+        tmp_path / "out.mp4",
+        workers=2,
+        workdir=tmp_path / "w2",
+        dry=False,
+        bind_cuda=True,
+        cuda_gpu_ids=["1", "3"],
+    )
+    assert ok2 is True
+    assert seen_envs == ["1", "3"]
+
+
 def test_plan_batch_queue_skips_high_fps_and_deduplicates_output_collisions(tmp_path: Path):
     f1 = tmp_path / "ep1.mkv"
     f2 = tmp_path / "ep1.mp4"
@@ -97,6 +171,9 @@ def test_has_vfi_deps_detects_windows_venv_layout(tmp_path: Path):
     for pkg in ("torch", "av", "safetensors", "numpy"):
         (site / pkg).mkdir(parents=True)
     assert _has_vfi_deps(py_exe) is True
+    assert _has_vfi_deps(py_exe, extra_pkgs=("spandrel",)) is False
+    (site / "spandrel").mkdir(parents=True)
+    assert _has_vfi_deps(py_exe, extra_pkgs=("spandrel",)) is True
 
 
 def test_resolve_stage_order():

@@ -12,15 +12,18 @@ from mediaboost.media import (
     PipeStderrCollector,
     atomic_output,
     count_frames,
+    detect_nvidia_gpu_ids,
     fmt_eta,
     format_concat_entry,
     format_exit_code,
     format_ffmpeg_pipe_error,
     format_rate,
+    mux_audio,
     normalize_exit_code,
     normalize_fps_fraction,
     parse_rate_str,
     probe_video_full,
+    remux_faststart,
     write_concat_list,
 )
 
@@ -204,3 +207,34 @@ def test_nvenc_hint_skipped_for_argument_errors(tmp_path: Path):
     # 编码器没输出任何 stderr 就退出（历史 batch 8 崩溃）仍然给出降 batch 提示。
     msg_empty = format_ffmpeg_pipe_error(tmp_path / "seg.mp4", "hevc_nvenc", 1, "")
     assert "NVENC 编码器异常退出" in msg_empty
+
+
+def test_detect_nvidia_gpu_ids_respects_cuda_visible_devices(monkeypatch):
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "1, 3")
+    assert detect_nvidia_gpu_ids() == ["1", "3"]
+
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "-1")
+    assert detect_nvidia_gpu_ids() == []
+
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
+    assert detect_nvidia_gpu_ids() == []
+
+
+def test_faststart_flag_only_added_for_mp4_containers(monkeypatch, tmp_path: Path):
+    import mediaboost.media as media_mod
+
+    seen_cmds: list[list[str]] = []
+    monkeypatch.setattr(media_mod, "run_ffmpeg", lambda cmd, **_kw: seen_cmds.append(list(cmd)))
+
+    mux_audio(tmp_path / "v.mp4", tmp_path / "s.mkv", tmp_path / "out.mkv", "ffmpeg", copy_audio=True)
+    mux_audio(tmp_path / "v.mp4", tmp_path / "s.mp4", tmp_path / "out.mp4", "ffmpeg", copy_audio=True)
+    remux_faststart(tmp_path / "v.mp4", tmp_path / "out.mkv", "ffmpeg")
+    remux_faststart(tmp_path / "v.mp4", tmp_path / "out.mp4", "ffmpeg")
+
+    assert "-movflags" not in seen_cmds[0]
+    assert "-map" in seen_cmds[0] and "0:s?" in seen_cmds[0]
+    assert "-c:s" in seen_cmds[0] and "-map_chapters" in seen_cmds[0]
+    assert "-movflags" in seen_cmds[1]
+    assert "0:s?" not in seen_cmds[1]
+    assert "-movflags" not in seen_cmds[2]
+    assert "-movflags" in seen_cmds[3]

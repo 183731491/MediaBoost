@@ -1,15 +1,10 @@
-"""Standalone RIFE 2x frame interpolation engine (MPS / CUDA / CPU async pipeline)."""
+"""Standalone RIFE 2x / arbitrary-fps frame interpolation engine (MPS / CUDA / CPU async pipeline)."""
 
 from __future__ import annotations
 
 import argparse
-import contextlib
-import json
-import queue
-import shutil
 import subprocess
 import sys
-import threading
 import time
 from collections.abc import Sequence
 from fractions import Fraction
@@ -23,20 +18,54 @@ from mediaboost.config import (
     install_termination_handlers,
     sanitize_name,
 )
-from mediaboost.manifest import Manifest, is_segment_ready, parse_shard, select_shard_segments
+from mediaboost.manifest import (
+    Manifest,
+    is_segment_ready,
+    mark_eof_remaining,
+    parse_shard,
+    select_shard_segments,
+)
 from mediaboost.media import (
-    PipeStderrCollector,
-    atomic_output,
-    concat_videos,
+    build_segment_encode_cmd,
+    decode_from,
     fmt_eta,
-    format_ffmpeg_pipe_error,
     format_rate,
-    mux_audio,
+    has_nvidia_gpu,
+    normalize_encoder,
     normalize_fps_fraction,
     probe_color,
-    probe_video_full,
-    remux_faststart,
+    probe_pyav,
 )
+from mediaboost.runner import (
+    check_shard_done,
+    finalize_shard_output,
+    merge_sharded_parts,
+    print_segment_status,
+    resolve_device,
+    resolve_dtype,
+    run_async_segment_pipeline,
+)
+
+__all__ = [
+    "VFI_ENCODERS",
+    "add_arguments",
+    "build_parser",
+    "decode_from",
+    "has_nvidia_gpu",
+    "keyframe_indices",
+    "main",
+    "mark_eof_remaining",
+    "normalize_vfi_encoder",
+    "plan_output_steps",
+    "plan_segments",
+    "probe",
+    "process_segment",
+    "resolve_device",
+    "resolve_dtype",
+    "resolve_out_fps_fraction",
+    "resolve_vfi_batch",
+    "run_vfi",
+]
 
 VFI_ENCODERS: tuple[str, ...] = (
     "libx264",
@@ -47,40 +76,6 @@ VFI_ENCODERS: tuple[str, ...] = (
     "hevc_nvenc",
 )
 
-_NVENC_PRESET_MAP = {
-    "ultrafast": "p1",
-    "superfast": "p1",
-    "veryfast": "p2",
-    "faster": "p2",
-    "fast": "p3",
-    "medium": "p4",
-    "auto": "p4",
-    "slow": "p5",
-    "slower": "p6",
-    "veryslow": "p7",
-}
-
-
-def has_nvidia_gpu() -> bool:
-    if sys.platform == "darwin":
-        return False
-    nvidia_smi = shutil.which("nvidia-smi")
-    if not nvidia_smi:
-        return False
-    try:
-        r = subprocess.run(
-            [nvidia_smi, "--query-gpu=index", "--format=csv,noheader"],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=5,
-            check=False,
-        )
-        return r.returncode == 0 and any(line.strip() for line in r.stdout.splitlines())
-    except Exception:
-        return False
-
 
 def normalize_vfi_encoder(
     encoder: str,
@@ -89,52 +84,7 @@ def normalize_vfi_encoder(
     nvenc_available: bool | None = None,
 ) -> str:
     """Normalize hardware encoder selection across macOS, Windows, and Linux."""
-    plat = platform or sys.platform
-    if plat == "darwin":
-        if encoder == "hevc_nvenc":
-            return "hevc_videotoolbox"
-        if encoder == "h264_nvenc":
-            return "h264_videotoolbox"
-        return encoder
-
-    if encoder in ("hevc_videotoolbox", "h264_videotoolbox"):
-        use_nvenc = has_nvidia_gpu() if nvenc_available is None else nvenc_available
-        if encoder == "hevc_videotoolbox":
-            return "hevc_nvenc" if use_nvenc else "libx265"
-        return "h264_nvenc" if use_nvenc else "libx264"
-    return encoder
-
-
-def resolve_device(requested: str) -> str:
-    import torch
-
-    if requested == "auto":
-        if torch.backends.mps.is_available():
-            return "mps"
-        if torch.cuda.is_available():
-            return "cuda:0"
-        return "cpu"
-    if requested.startswith("cuda") and not torch.cuda.is_available():
-        if torch.backends.mps.is_available():
-            print(f"提示：当前环境无 CUDA，自动切换设备 {requested} → mps", flush=True)
-            return "mps"
-        sys.exit(f"当前环境不支持设备 {requested}（无 CUDA），请改用 --device mps 或 --device cpu")
-    if requested.startswith("mps") and not torch.backends.mps.is_available():
-        if torch.cuda.is_available():
-            print(f"提示：当前环境无 MPS，自动切换设备 {requested} → cuda:0", flush=True)
-            return "cuda:0"
-        sys.exit("当前 PyTorch / 系统不支持 MPS，请改用 --device cpu")
-    return requested
-
-
-def resolve_dtype(requested: str, device: str):
-    import torch
-
-    if requested == "fp16":
-        return torch.float16
-    if requested == "fp32":
-        return torch.float32
-    return torch.float16 if device.startswith(("mps", "cuda")) else torch.float32
+    return normalize_encoder(encoder, platform=platform, nvenc_available=nvenc_available)
 
 
 # 自动 batch 的分档阈值（像素数）。实测 3840x2160（8.3Mpx）在 batch 4 下显存打满
@@ -196,98 +146,10 @@ def plan_output_steps(
 
 
 def probe(path: Path, ffprobe: str, *, target_fps: float = 0.0) -> dict:
-    """Fast probe via PyAV preserving exact Fraction fps, start_time, and color metadata."""
-    import av
-
-    with av.open(str(path)) as c:
-        vs = c.streams.video[0]
-        fps_frac = normalize_fps_fraction(vs.average_rate or vs.guessed_rate)
-        out_fps_frac = resolve_out_fps_fraction(fps_frac, target_fps)
-        fps = float(fps_frac)
-        dur = float(c.duration / av.time_base) if c.duration else float(vs.duration * vs.time_base)
-        frames = int(vs.frames or 0)
-        if frames <= 1:
-            frames = int(round(dur * fps))
-        width, height = vs.width, vs.height
-        has_audio = any(s.type == "audio" for s in c.streams)
-        start_time = float(vs.start_time * vs.time_base) if vs.start_time is not None else 0.0
-    color = probe_color(ffprobe, path, width, height)
-    return {
-        "W": width,
-        "H": height,
-        "fps": fps,
-        "fps_frac": fps_frac,
-        "out_fps_frac": out_fps_frac,
-        "frames": frames,
-        "has_audio": has_audio,
-        "duration": dur,
-        "start_time": start_time,
-        "color": color,
-    }
-
-
-def decode_from(
-    path: Path,
-    first_index: int,
-    fps: float,
-    count: int,
-    *,
-    start_time: float | None = None,
-):
-    """Decode up to count RGB24 frames starting at first_index (start_time-aware seek + fallback)."""
-    import av
-
-    def _run_decode(do_seek: bool):
-        with av.open(str(path)) as c:
-            vs = c.streams.video[0]
-            vs.thread_type = "AUTO"
-            tb = float(vs.time_base)
-            base_sec = (
-                start_time
-                if start_time is not None
-                else (float(vs.start_time * vs.time_base) if vs.start_time is not None else 0.0)
-            )
-            dur_sec = (
-                float(c.duration / av.time_base)
-                if c.duration
-                else (float(vs.duration * vs.time_base) if vs.duration else 0.0)
-            )
-            rel_start = first_index / fps
-            target_sec = base_sec + rel_start
-            if do_seek and rel_start > 0.5:
-                with contextlib.suppress(Exception):
-                    c.seek(int(round(target_sec / tb)), stream=vs, backward=True)
-            tol = 0.5 / fps
-            yielded = 0
-            seen_any = False
-            for packet in c.demux(vs):
-                try:
-                    decoded_frames = packet.decode()
-                except av.InvalidDataError:
-                    continue
-                for frame in decoded_frames:
-                    seen_any = True
-                    if frame.pts is not None and frame.pts * tb < target_sec - tol:
-                        continue
-                    yield frame.to_ndarray(format="rgb24")
-                    yielded += 1
-                    if yielded >= count:
-                        return
-            if do_seek and not seen_any and dur_sec > 0 and rel_start < dur_sec - 0.1:
-                # Some unindexed containers (e.g. short MPEG-TS) seek straight to EOF; fall back cleanly.
-                yield None
-
-    want_seek = (first_index / fps) > 0.5
-    need_fallback = False
-    for item in _run_decode(do_seek=want_seek):
-        if item is None:
-            need_fallback = True
-            break
-        yield item
-    if need_fallback:
-        for item in _run_decode(do_seek=False):
-            if item is not None:
-                yield item
+    """Fast probe via PyAV preserving exact Fraction fps, out_fps_frac, start_time, and color metadata."""
+    info = probe_pyav(path, ffprobe, probe_color_fn=probe_color)
+    info["out_fps_frac"] = resolve_out_fps_fraction(info["fps_frac"], target_fps)
+    return info
 
 
 def keyframe_indices(src: Path, fps: float, ffprobe: str, *, start_time: float = 0.0) -> list[int]:
@@ -366,92 +228,38 @@ def plan_segments(
     return segs
 
 
-def mark_eof_remaining(selected: Sequence[dict], after_index: int) -> None:
-    """Mark segments after an early-EOF segment as skipped_eof so merge does not stall."""
-    for seg in selected:
-        if seg["i"] > after_index and seg.get("status") != "done":
-            seg["status"] = "skipped_eof"
-
-
 def _segment_encode_cmd(ffmpeg: str, info: dict, dst: Path, args) -> list[str]:
-    width, height = info["W"], info["H"]
-    rate_str = format_rate(info["out_fps_frac"])
-    color = info.get("color") or {}
-
-    cmd = [
+    return build_segment_encode_cmd(
         ffmpeg,
-        "-y",
-        "-hide_banner",
-        "-loglevel",
-        "error",
-        "-f",
-        "rawvideo",
-        "-pix_fmt",
-        "rgb24",
-        "-s",
-        f"{width}x{height}",
-        "-r",
-        rate_str,
-        "-i",
-        "-",
-    ]
-
-    cspace = color.get("space")
-    out_range = "pc" if color.get("range") == "pc" else "tv"
-    if cspace in ("bt709", "bt470bg", "smpte170m", "bt2020nc"):
-        vf = f"scale=out_color_matrix={cspace}:out_range={out_range},format=yuv420p"
-        cmd += ["-vf", vf]
-
-    if args.encoder in ("h264_videotoolbox", "hevc_videotoolbox"):
-        cmd += ["-c:v", args.encoder, "-q:v", str(args.quality), "-pix_fmt", "yuv420p"]
-        if args.encoder == "hevc_videotoolbox":
-            cmd += ["-tag:v", "hvc1", "-profile:v", "main"]
-    elif args.encoder in ("h264_nvenc", "hevc_nvenc"):
-        nv_preset = _NVENC_PRESET_MAP.get(args.preset, args.preset)
-        cmd += [
-            "-c:v",
-            args.encoder,
-            "-preset",
-            nv_preset,
-            "-rc",
-            "vbr",
-            "-cq",
-            str(args.crf),
-            "-b:v",
-            "0",
-            "-pix_fmt",
-            "yuv420p",
-        ]
-        if args.encoder == "hevc_nvenc":
-            cmd += ["-tag:v", "hvc1"]
-    else:
-        cmd += ["-c:v", args.encoder, "-crf", str(args.crf), "-preset", args.preset, "-pix_fmt", "yuv420p"]
-        if args.encoder == "libx265":
-            cmd += ["-tag:v", "hvc1"]
-
-    if cspace:
-        cmd += ["-colorspace", cspace]
-    if color.get("primaries"):
-        cmd += ["-color_primaries", color["primaries"]]
-    if color.get("trc"):
-        cmd += ["-color_trc", color["trc"]]
-    if color.get("range") or cspace in ("bt709", "bt470bg", "smpte170m", "bt2020nc"):
-        cmd += ["-color_range", out_range]
-
-    cmd.append(str(dst))
-    return cmd
+        info["W"],
+        info["H"],
+        info["out_fps_frac"],
+        info.get("color"),
+        dst,
+        encoder=args.encoder,
+        crf=args.crf,
+        preset=args.preset,
+        quality=args.quality,
+    )
 
 
-def _detect_scene_cuts(img_active, threshold: float) -> list[bool]:
+def _compute_pair_mads(img_active) -> list[float]:
     import torch.nn.functional as F
 
     pairs = img_active.shape[0] - 1
+    if pairs <= 0:
+        return []
+    k = 16 if min(img_active.shape[2], img_active.shape[3]) >= 128 else 4
+    thumb = F.avg_pool2d(img_active, kernel_size=k).float()
+    mad = (thumb[:-1] - thumb[1:]).abs().mean(dim=(1, 2, 3))
+    return mad.cpu().tolist()
+
+
+def _detect_scene_cuts(img_active, threshold: float) -> list[bool]:
+    pairs = img_active.shape[0] - 1
     if threshold <= 0 or pairs <= 0:
         return [False] * pairs
-    k = 16 if min(img_active.shape[2], img_active.shape[3]) >= 128 else 4
-    thumb = F.avg_pool2d(img_active.float(), kernel_size=k)
-    mad = (thumb[:-1] - thumb[1:]).abs().mean(dim=(1, 2, 3))
-    return (mad >= threshold).cpu().tolist()
+    return [m >= threshold for m in _compute_pair_mads(img_active)]
 
 
 def process_segment(
@@ -465,7 +273,7 @@ def process_segment(
     device: str,
     dtype,
 ) -> tuple[int, int, int]:
-    """3-stage async pipeline: decoder thread -> GPU inference main thread -> ffmpeg encoder thread."""
+    """3-stage async pipeline: decoder thread -> GPU RIFE inference -> FFmpeg encoder thread."""
     import numpy as np
     import torch
 
@@ -476,87 +284,18 @@ def process_segment(
     is_first = seg["a"] == 0
     non_blocking = device.startswith("cuda")
     batch_sz = resolve_vfi_batch(args.batch, width, height)
-
-    dst.parent.mkdir(parents=True, exist_ok=True)
-    proc = subprocess.Popen(
-        _segment_encode_cmd(ffmpeg, info, dst, args),
-        stdin=subprocess.PIPE,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.PIPE,
-    )
-    assert proc.stderr is not None
-    stderr_collector = PipeStderrCollector(proc.stderr)
     pad = getattr(model, "pad_align", 1)
     chunk = max(args.chunk, batch_sz + 1)
     want = seg["n"] + (int(round(fps * 2)) if (seg.get("tail") and not getattr(args, "limit", 0)) else 0)
     start_time = info.get("start_time", 0.0)
 
-    dec_q: queue.Queue = queue.Queue(maxsize=2)
-    enc_q: queue.Queue = queue.Queue(maxsize=3)
-    stop_ev = threading.Event()
-    errors: list[BaseException] = []
-    pipe_errors: list[BaseException] = []
-    stats = {"decoded": 0, "written": 0, "scene_cuts": 0}
+    scene_cuts = 0
     ts_cache: dict[tuple[int, int], torch.Tensor] = {}
-
-    def put_safe(q: queue.Queue, item) -> bool:
-        while not stop_ev.is_set():
-            try:
-                q.put(item, timeout=0.2)
-                return True
-            except queue.Full:
-                continue
-        return False
-
-    def get_safe(q: queue.Queue):
-        while not stop_ev.is_set():
-            try:
-                return True, q.get(timeout=0.2)
-            except queue.Empty:
-                continue
-        return False, None
-
-    def decoder_worker() -> None:
-        buf: list[np.ndarray] = []
-        base = 0
-        try:
-            for fr in decode_from(src, seg["a"], fps, want, start_time=start_time):
-                if stop_ev.is_set():
-                    return
-                stats["decoded"] += 1
-                buf.append(fr)
-                if len(buf) >= chunk:
-                    if not put_safe(dec_q, (buf, base, False)):
-                        return
-                    base += len(buf) - 1
-                    buf = [buf[-1]]
-            if buf and not stop_ev.is_set():
-                put_safe(dec_q, (buf, base, True))
-        except BaseException as exc:
-            errors.append(exc)
-            stop_ev.set()
-        finally:
-            put_safe(dec_q, None)
-
-    def encoder_worker() -> None:
-        assert proc.stdin is not None
-        try:
-            while True:
-                ok, item = get_safe(enc_q)
-                if not ok or item is None:
-                    return
-                for frame_arr in item:
-                    buf = frame_arr if frame_arr.flags["C_CONTIGUOUS"] else np.ascontiguousarray(frame_arr)
-                    proc.stdin.write(buf)
-                    stats["written"] += 1
-        except OSError as exc:
-            pipe_errors.append(exc)
-            stop_ev.set()
-        except BaseException as exc:
-            errors.append(exc)
-            stop_ev.set()
+    static_thresh = float(getattr(args, "static_threshold", 0.0) or 0.0)
+    need_mad = args.scene_threshold > 0 or static_thresh > 0
 
     def run_block(blk: list[np.ndarray], base_idx: int, _tail: bool) -> list[np.ndarray]:
+        nonlocal scene_cuts
         g_start = seg["a"] + base_idx
         g_end = g_start + len(blk) - 1
         steps = plan_output_steps(g_start, g_end, ratio, is_first=is_first)
@@ -579,24 +318,30 @@ def process_segment(
 
         arr = np.stack(blk)
         t = torch.from_numpy(arr).to(device, non_blocking=non_blocking)
-        img_active = t.permute(0, 3, 1, 2).float().div_(255.0).to(dtype)
+        img_active = t.permute(0, 3, 1, 2).to(dtype).div_(255.0)
+        del t
 
-        cuts = _detect_scene_cuts(img_active, args.scene_threshold)
+        mads = _compute_pair_mads(img_active) if need_mad else None
 
         normal_jobs: list[tuple[int, int, float]] = []
         for out_pos, local_idx, alpha in interp_jobs:
-            if cuts[local_idx]:
-                stats["scene_cuts"] += 1
+            if mads is not None and args.scene_threshold > 0 and mads[local_idx] >= args.scene_threshold:
+                scene_cuts += 1
+                out_frames[out_pos] = blk[local_idx] if alpha < 0.5 else blk[local_idx + 1]
+            elif mads is not None and static_thresh > 0 and mads[local_idx] <= static_thresh:
                 out_frames[out_pos] = blk[local_idx] if alpha < 0.5 else blk[local_idx + 1]
             else:
                 normal_jobs.append((out_pos, local_idx, alpha))
 
         if normal_jobs:
             img = pad_to_patch_size(img_active, (pad, pad), padding_mode="reflect") if pad > 1 else img_active
+            del img_active
             ph, pw = img.shape[2], img.shape[3]
             if (ph, pw) not in ts_cache:
-                ts_cache[(ph, pw)] = torch.full(
-                    (batch_sz, 1, ph, pw), 0.5, device=img.device, dtype=img.dtype
+                ts_cache[(ph, pw)] = (
+                    torch.tensor(0.5, device=img.device, dtype=img.dtype)
+                    .view(1, 1, 1, 1)
+                    .expand(batch_sz, 1, ph, pw)
                 )
             ts_half = ts_cache[(ph, pw)]
 
@@ -622,23 +367,29 @@ def process_segment(
                     )
                     feat_map = {orig_i: pos for pos, orig_i in enumerate(needed_frames)}
 
+                all_pair_ids = [idx for _, idx, _ in normal_jobs]
+                all_idx0 = torch.tensor(all_pair_ids, device=img.device, dtype=torch.long)
+                all_idx1 = all_idx0 + 1
+                if feat_map is not None:
+                    all_f0_idx = torch.tensor(
+                        [feat_map[i] for i in all_pair_ids], device=img.device, dtype=torch.long
+                    )
+                    all_f1_idx = torch.tensor(
+                        [feat_map[i + 1] for i in all_pair_ids], device=img.device, dtype=torch.long
+                    )
+                else:
+                    all_f0_idx = all_idx0
+                    all_f1_idx = all_idx1
+
                 for start_p in range(0, len(normal_jobs), batch_sz):
-                    batch_jobs = normal_jobs[start_p : start_p + batch_sz]
+                    end_p = min(start_p + batch_sz, len(normal_jobs))
+                    batch_jobs = normal_jobs[start_p:end_p]
                     b = len(batch_jobs)
-                    pair_ids = [idx for _, idx, _ in batch_jobs]
                     alphas = [alpha for _, _, alpha in batch_jobs]
-                    idx0 = torch.tensor(pair_ids, device=img.device, dtype=torch.long)
-                    idx1 = idx0 + 1
-                    if feat_map is None:
-                        f0 = feats.index_select(0, idx0)
-                        f1 = feats.index_select(0, idx1)
-                    else:
-                        f0 = feats.index_select(
-                            0, torch.tensor([feat_map[i] for i in pair_ids], device=img.device)
-                        )
-                        f1 = feats.index_select(
-                            0, torch.tensor([feat_map[i + 1] for i in pair_ids], device=img.device)
-                        )
+                    idx0 = all_idx0[start_p:end_p]
+                    idx1 = all_idx1[start_p:end_p]
+                    f0 = feats.index_select(0, all_f0_idx[start_p:end_p])
+                    f1 = feats.index_select(0, all_f1_idx[start_p:end_p])
                     if all(abs(a - 0.5) < 1e-6 for a in alphas):
                         ts_batch = ts_half[:b]
                     else:
@@ -653,88 +404,31 @@ def process_segment(
                         timestep=ts_batch,
                         cache={"img0": f0, "img1": f1},
                     )
-                    mids = mids[:, :, :height, :width].clamp_(0, 1)
-                    mids_np = mids.mul(255).to(torch.uint8).permute(0, 2, 3, 1).cpu().numpy()
+                    mids_np = (
+                        mids[:, :, :height, :width]
+                        .clamp_(0, 1)
+                        .mul_(255)
+                        .to(torch.uint8)
+                        .permute(0, 2, 3, 1)
+                        .cpu()
+                        .numpy()
+                    )
                     for k_pos, (out_pos, _, _) in enumerate(batch_jobs):
                         out_frames[out_pos] = mids_np[k_pos]
 
         return [fr for fr in out_frames if fr is not None]
 
-    t_dec = threading.Thread(target=decoder_worker, name="rife-decoder", daemon=True)
-    t_enc = threading.Thread(target=encoder_worker, name="rife-encoder", daemon=True)
-    t_dec.start()
-    t_enc.start()
-
-    try:
-        while not stop_ev.is_set():
-            ok, item = get_safe(dec_q)
-            if not ok or item is None:
-                break
-            blk, base_idx, is_tail = item
-            frames_out = run_block(blk, base_idx, is_tail)
-            if frames_out and not put_safe(enc_q, frames_out):
-                break
-    except BaseException as exc:
-        errors.append(exc)
-        stop_ev.set()
-    finally:
-        if errors or pipe_errors:
-            stop_ev.set()
-            if proc.stdin:
-                with contextlib.suppress(Exception):
-                    proc.stdin.close()
-            t_dec.join(timeout=5.0)
-            t_enc.join(timeout=5.0)
-            if pipe_errors and not errors:
-                # Encoder likely exited on its own (e.g. NVENC OOM); let it flush stderr before terminating.
-                try:
-                    rc = proc.wait(timeout=3.0)
-                except subprocess.TimeoutExpired:
-                    with contextlib.suppress(Exception):
-                        proc.terminate()
-                    try:
-                        rc = proc.wait(timeout=3.0)
-                    except subprocess.TimeoutExpired:
-                        with contextlib.suppress(Exception):
-                            proc.kill()
-                        rc = proc.wait()
-            else:
-                with contextlib.suppress(Exception):
-                    proc.terminate()
-                try:
-                    rc = proc.wait(timeout=5.0)
-                except subprocess.TimeoutExpired:
-                    with contextlib.suppress(Exception):
-                        proc.kill()
-                    rc = proc.wait()
-        else:
-            put_safe(enc_q, None)
-            t_dec.join(timeout=10.0)
-            t_enc.join()
-            if proc.stdin:
-                with contextlib.suppress(Exception):
-                    proc.stdin.close()
-            rc = proc.wait()
-        stderr_tail = stderr_collector.text()
-        if device.startswith("mps"):
-            torch.mps.empty_cache()
-        elif device.startswith("cuda"):
-            torch.cuda.empty_cache()
-
-    if errors:
-        raise errors[0]
-    if pipe_errors:
-        raise RuntimeError(
-            format_ffmpeg_pipe_error(dst, args.encoder, rc, stderr_tail, exc=pipe_errors[0])
-        ) from pipe_errors[0]
-    if rc != 0:
-        raise RuntimeError(format_ffmpeg_pipe_error(dst, args.encoder, rc, stderr_tail))
-    if stats["written"] == 0:
-        if dst.exists():
-            with contextlib.suppress(OSError):
-                dst.unlink()
-        return 0, stats["decoded"], stats["scene_cuts"]
-    return stats["written"], stats["decoded"], stats["scene_cuts"]
+    written, decoded = run_async_segment_pipeline(
+        frame_iter=decode_from(src, seg["a"], fps, want, start_time=start_time),
+        encode_cmd=_segment_encode_cmd(ffmpeg, info, dst, args),
+        dst=dst,
+        encoder=args.encoder,
+        block_size=chunk,
+        process_block=run_block,
+        device=device,
+        overlap=1,
+    )
+    return written, decoded, scene_cuts
 
 
 def add_arguments(ap: argparse.ArgumentParser) -> argparse.ArgumentParser:
@@ -762,7 +456,7 @@ def add_arguments(ap: argparse.ArgumentParser) -> argparse.ArgumentParser:
         "--batch",
         type=int,
         default=0,
-        help="一次前向的帧对数（0=自动：4K 用 4，5K 及以上用 2，其余用 8）",
+        help="一次前向的帧对数（0=自动：4K 用 4，2160p/5K 及以上用 2，其余用 8）",
     )
     ap.add_argument("--chunk", type=int, default=32, help="一次搬上 GPU 的帧数")
     ap.add_argument(
@@ -770,6 +464,19 @@ def add_arguments(ap: argparse.ArgumentParser) -> argparse.ArgumentParser:
         type=float,
         default=0.25,
         help="切镜检测阈值 0~1（默认 0.25，硬切时复用原帧防鬼影；0 关闭）",
+    )
+    ap.add_argument(
+        "--static-threshold",
+        type=float,
+        default=1e-4,
+        help="静止帧复用阈值（默认 1e-4，几乎无变化时直接复用原帧提速防闪烁；0 关闭）",
+    )
+    ap.add_argument(
+        "--rife-scale",
+        type=float,
+        choices=[0.25, 0.5, 1.0],
+        default=1.0,
+        help="RIFE 光流尺度（默认 1.0 全分辨率；4K 大运动可设 0.5 提速约 1.5× 且扩大感受野）",
     )
     ap.add_argument(
         "--encoder",
@@ -793,7 +500,12 @@ def add_arguments(ap: argparse.ArgumentParser) -> argparse.ArgumentParser:
     ap.add_argument("--only", type=int, default=-1, help="只跑第 N 段（从 0 开始）")
     ap.add_argument("--status", action="store_true")
     ap.add_argument("--keep-segments", action="store_true")
-    ap.add_argument("--benchmark", action=argparse.BooleanOptionalAction, default=False)
+    ap.add_argument(
+        "--benchmark",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="启用 cuDNN benchmark（4K RIFE 实测无提速且增大显存，默认关闭）",
+    )
     ap.add_argument("--ffmpeg", default=None)
     ap.add_argument("--ffprobe", default=None)
     ap.add_argument(
@@ -824,41 +536,17 @@ def run_vfi(args: argparse.Namespace) -> None:
     stem = sanitize_name(src.stem, max_len=20)
     workdir = Path(args.workdir).expanduser() if args.workdir else default_work_dir("rife") / stem
 
-    # ---- 分片合并模式（不需要加载 PyTorch / 模型；一次性无损合入源音轨）
     if args.merge_parts:
-        parts: list[Path] = []
-        part_manifests: list[dict] = []
-        for d_str in args.merge_parts.split(","):
-            d = Path(d_str.strip()).expanduser()
-            mf = json.loads((d / "manifest.json").read_text(encoding="utf-8"))
-            part = mf.get("part")
-            if not part or not Path(part).exists():
-                sys.exit(f"{d} 还没有 part 文件（分片未跑完？）")
-            parts.append(Path(part))
-            part_manifests.append(mf)
         out = Path(args.out).expanduser() if args.out else workdir / f"{src.stem}_60fps.mp4"
-        src_info = probe_video_full(ffprobe, src)
-        video_only = workdir / "_merged_video.mp4"
-        print(f"合并 {len(parts)} 个分片并无损合入音轨 …", flush=True)
-        concat_videos(parts, video_only, workdir / "concat_parts.txt", ffmpeg)
-        try:
-            with atomic_output(out) as tmp_out:
-                if src_info["has_audio"]:
-                    mux_audio(video_only, src, tmp_out, ffmpeg, copy_audio=True)
-                else:
-                    remux_faststart(video_only, tmp_out, ffmpeg)
-        finally:
-            if video_only.exists():
-                with contextlib.suppress(OSError):
-                    video_only.unlink()
-        print(f"完成: {out}  ({out.stat().st_size / 2**30:.2f} GB)", flush=True)
-        if not args.keep_segments:
-            for mf in part_manifests:
-                for seg in mf.get("segments", []):
-                    p = Path(seg["out"]) if seg.get("out") else None
-                    if p and p.exists():
-                        with contextlib.suppress(OSError):
-                            p.unlink()
+        merge_sharded_parts(
+            merge_parts_spec=args.merge_parts,
+            src=src,
+            out=out,
+            workdir=workdir,
+            ffmpeg=ffmpeg,
+            ffprobe=ffprobe,
+            keep_segments=args.keep_segments,
+        )
         return
 
     mapped_enc = normalize_vfi_encoder(args.encoder)
@@ -896,11 +584,15 @@ def run_vfi(args: argparse.Namespace) -> None:
     }
     if args.target_fps > 0:
         manifest_params["target_fps"] = format_rate(info["out_fps_frac"])
+    if args.rife_scale != 1.0:
+        manifest_params["rife_scale"] = args.rife_scale
+    if args.static_threshold != 1e-4:
+        manifest_params["static_threshold"] = args.static_threshold
     manifest = Manifest(workdir / "manifest.json", src, manifest_params)
     if manifest.rebuilt:
         print("参数变了或清单损坏，重建补帧计划", flush=True)
 
-    total = args.limit or info["frames"]
+    total = min(args.limit, info["frames"]) if args.limit > 0 else info["frames"]
     cspace = (info.get("color") or {}).get("space") or "auto"
     eff_batch = resolve_vfi_batch(args.batch, info["W"], info["H"])
     print(
@@ -929,14 +621,7 @@ def run_vfi(args: argparse.Namespace) -> None:
     (workdir / "segments").mkdir(parents=True, exist_ok=True)
 
     if args.status:
-        done = sum(1 for s in segs if is_segment_ready(s))
-        print(f"段数 {len(segs)}，已完成 {done}")
-        view: list = segs[:5] + ["…"] + segs[-5:] if len(segs) > 10 else list(segs)
-        for s in view:
-            if isinstance(s, dict):
-                print(f"  #{s['i']:4d}  帧[{s['a']},{s['b']}]  {s['status']}")
-            else:
-                print(f"  {s}")
+        print_segment_status(segs)
         return
 
     k, shard_n = (0, 1) if args.only >= 0 else parse_shard(args.shard)
@@ -955,19 +640,17 @@ def run_vfi(args: argparse.Namespace) -> None:
     out_fps_tag = int(round(float(info["out_fps_frac"])))
     out = Path(args.out).expanduser() if args.out else workdir / f"{src.stem}_{out_fps_tag}fps.mp4"
 
-    if not todo:
-        print("本分片已全部完成" + (f"，结果在 {out}" if out.exists() else ""), flush=True)
-        if out.exists():
-            if manifest.data.get("part") != str(out):
-                manifest.data["part"] = str(out)
-                manifest.save()
-            return
-    else:
+    if check_shard_done(todo, out, manifest):
+        return
+
+    if todo:
         t_load = time.time()
         try:
             model = load_rife_model(model_path, device, dtype)
         except FileNotFoundError as exc:
             sys.exit(str(exc))
+        if args.rife_scale != 1.0:
+            model.set_scale(args.rife_scale)
         print(f"模型加载 {time.time() - t_load:.2f}s；待跑 {len(todo)}/{len(selected)} 段", flush=True)
         t_all = time.time()
         total_todo_frames = sum(s["n"] for s in todo)
@@ -1012,51 +695,21 @@ def run_vfi(args: argparse.Namespace) -> None:
             flush=True,
         )
 
-    unresolved = [s for s in selected if not is_segment_ready(s) and s.get("status") != "skipped_eof"]
-    files = [Path(s["out"]) for s in selected if is_segment_ready(s) and s.get("frames_out")]
-    if unresolved or not files:
-        print(f"还有 {len(unresolved)} 段没跑完，先不拼接", flush=True)
-        return
-
-    if shard_n > 1:
-        print("注意：这是本分片的纯视频 part 文件，全部分片跑完后用 --merge-parts 合并并合入音轨", flush=True)
-        with atomic_output(out) as tmp_out:
-            concat_videos(files, tmp_out, workdir / f"concat_{k}.txt", ffmpeg)
-    else:
-        video_only = workdir / f"_video_{shard_n}_{k}.mp4"
-        concat_videos(files, video_only, workdir / f"concat_{k}.txt", ffmpeg)
-        try:
-            with atomic_output(out) as tmp_out:
-                if info["has_audio"]:
-                    if args.only < 0 and not args.limit:
-                        mux_audio(video_only, src, tmp_out, ffmpeg, copy_audio=True)
-                    else:
-                        mux_audio(
-                            video_only,
-                            src,
-                            tmp_out,
-                            ffmpeg,
-                            copy_audio=False,
-                            start=selected[0]["a"] / info["fps"],
-                            dur=(selected[-1]["b"] - selected[0]["a"] + 1) / info["fps"],
-                        )
-                else:
-                    remux_faststart(video_only, tmp_out, ffmpeg)
-        finally:
-            if video_only.exists():
-                with contextlib.suppress(OSError):
-                    video_only.unlink()
-
-    manifest.data["part"] = str(out)
-    manifest.save()
-    print(f"完成: {out}  ({out.stat().st_size / 2**30:.2f} GB)", flush=True)
-
-    if not args.keep_segments and shard_n == 1:
-        for s in selected:
-            p = Path(s["out"]) if s.get("out") else None
-            if p and p.exists():
-                with contextlib.suppress(OSError):
-                    p.unlink()
+    finalize_shard_output(
+        selected=selected,
+        manifest=manifest,
+        workdir=workdir,
+        src=src,
+        out=out,
+        info=info,
+        k=k,
+        shard_n=shard_n,
+        ffmpeg=ffmpeg,
+        ffprobe=ffprobe,
+        only=args.only,
+        limit=args.limit,
+        keep_segments=args.keep_segments,
+    )
 
 
 def main(argv: Sequence[str] | None = None) -> None:
