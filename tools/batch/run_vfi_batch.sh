@@ -51,23 +51,70 @@ VID_EXTS=" mp4 mkv mov avi wmv flv ts m4v webm "
 : "${VFI_PRESET:=p5}"
 : "${WORKERS:=2}"
 COMMON=(--task vfi --target-fps 60 --vfi-encoder hevc_nvenc --vfi-preset "$VFI_PRESET" --vfi-crf "$VFI_CRF" --workers "$WORKERS")
-[ -n "${EXTRA_ARGS:-}" ] && COMMON+=(${EXTRA_ARGS})
+if [ -n "${EXTRA_ARGS:-}" ]; then
+  read -r -a _extra_arr <<< "$EXTRA_ARGS"
+  COMMON+=("${_extra_arr[@]}")
+fi
+if [ -d "$SRCROOT/$PARTS" ]; then
+  PART_LIST=("$PARTS")
+else
+  read -r -a PART_LIST <<< "$PARTS"
+fi
 MODE="${1:-eps}"
 
 say() { echo "[$(date '+%F %H:%M:%S')] $*" | tee -a "$LOGDIR/zhuxian_watchdog.log"; }
 
-kill_mediaboost() {
-  # 先按进程树杀（连带 ffmpeg / shard python），再按命令行兜底清扫
-  taskkill /F /T /IM mediaboost.exe >/dev/null 2>&1
-  "$PY" - <<'PYEOF' >/dev/null 2>&1
-import subprocess, sys
+kill_job_tree() {  # $1=工作目录（只杀关联该工作目录的 mediaboost/ffmpeg 进程树，绝不误杀自身）
+  local wdir="$1"
+  "$PY" - "$wdir" "$$" <<'PYEOF' >/dev/null 2>&1
+import os, re, subprocess, sys
+from pathlib import Path
+
+wdir_raw = sys.argv[1]
+skip_pids = {os.getpid(), os.getppid()}
+if len(sys.argv) > 2 and sys.argv[2].isdigit():
+    skip_pids.add(int(sys.argv[2]))
+
+# 匹配正/反斜杠两种写法的 workdir 路径（仅针对本次卡死任务，避免误伤其他任务或看门狗自身）
+norm = str(Path(wdir_raw))
+tokens = {t.lower() for t in (wdir_raw, norm, norm.replace("\\", "/"), norm.replace("/", "\\")) if t}
+
 ps = subprocess.run(
-    ["powershell", "-NoProfile", "-Command",
-     "Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -match 'mediaboost' } | ForEach-Object { $_.ProcessId }"],
-    capture_output=True, text=True,
-).stdout.split()
-for pid in ps:
-    subprocess.run(["taskkill", "/F", "/PID", pid], capture_output=True)
+    [
+        "powershell",
+        "-NoProfile",
+        "-Command",
+        "Get-CimInstance Win32_Process | Select-Object ProcessId,Name,CommandLine | ConvertTo-Json -Compress",
+    ],
+    capture_output=True,
+    text=True,
+    encoding="utf-8",
+    errors="replace",
+).stdout.strip()
+if not ps:
+    sys.exit(0)
+import json
+try:
+    procs = json.loads(ps)
+except json.JSONDecodeError:
+    sys.exit(0)
+if isinstance(procs, dict):
+    procs = [procs]
+
+targets = []
+for p in procs:
+    pid = p.get("ProcessId")
+    name = (p.get("Name") or "").lower()
+    cmd = (p.get("CommandLine") or "").lower()
+    if not isinstance(pid, int) or pid in skip_pids:
+        continue
+    if name in ("powershell.exe", "pwsh.exe", "bash.exe", "sh.exe"):
+        continue
+    if any(tok in cmd for tok in tokens) and re.search(r"mediaboost|ffmpeg", cmd):
+        targets.append(pid)
+
+for pid in targets:
+    subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)], capture_output=True)
 PYEOF
   sleep 3
 }
@@ -123,7 +170,7 @@ run_guarded() {  # $1=标签 $2=stdout 文件 $3=监控目录 $4=输出目录 $5
       fi
       if [ $((now - last_change)) -ge $((WATCHDOG_MIN * 60)) ]; then
         say "[$label] 看门狗：${WATCHDOG_MIN} 分钟没有新段完成且输出无写入（段数=$n），判定卡死 → 杀进程重试"
-        kill_mediaboost
+        kill_job_tree "$wdir"
         echo "__DONE__ rc=killed" >>"$out"
         break
       fi
@@ -186,9 +233,9 @@ wait_cool() {  # 等 GPU 降温：达到 GPU_TEMP_MAX 或温度进入平台（�
   done
 }
 
-out_stem() {  # $1=源文件词干 → 成品词干：源名里的 "NNfps" 改成 60fps；没有 fps 标记则加 _60fps
-  if printf '%s' "$1" | grep -Eq '(^|[^0-9])[0-9]{2}fps'; then
-    printf '%s' "$1" | sed -E 's/([0-9]{2})fps/60fps/'
+out_stem() {  # $1=源文件词干 → 成品词干：源名里的 "NN(.NN)fps" 改成 60fps；没有 fps 标记则加 _60fps
+  if printf '%s' "$1" | grep -Eiq '(^|[^A-Za-z0-9])[0-9]+(\.[0-9]+)?fps([^A-Za-z0-9]|$)'; then
+    printf '%s' "$1" | sed -E 's/([0-9]+(\.[0-9]+)?)[Ff][Pp][Ss]/60fps/'
   else
     printf '%s_60fps' "$1"
   fi
@@ -204,12 +251,15 @@ existing_output() {  # $1=输出目录 $2=源词干；成品存在则回显路�
 }
 
 jobdir() {  # 与 mediaboost 内部 make_job_workdir 完全一致，保证能复用已有段
-  "$PY" -c "
+  local res
+  res="$(PYTHONPATH="$ROOT/src${PYTHONPATH:+:$PYTHONPATH}" "$PY" -c "
 import sys
 from pathlib import Path
 from mediaboost.pipeline import make_job_workdir
-print(make_job_workdir(Path(sys.argv[1]), Path(sys.argv[2]))
-)" "$WORKROOT" "$1" 2>/dev/null || echo "$WORKROOT/job_$(date +%s)"
+print(make_job_workdir(Path(sys.argv[1]), Path(sys.argv[2])))
+" "$WORKROOT" "$1")" || return 1
+  [ -n "$res" ] || return 1
+  printf '%s\n' "$res"
 }
 
 cleanup_finished() {  # dir 模式回收"已完成集"的段目录（成品存在且目录 10 分钟没人写）
@@ -219,10 +269,13 @@ from pathlib import Path
 work, outroot, part = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3]
 outdir = outroot / part
 freed = 0
+fps_pat = re.compile(r"(?<![A-Za-z0-9])\d+(?:\.\d+)?fps(?![A-Za-z0-9])", flags=re.IGNORECASE)
 for d in work.iterdir():
     if not d.is_dir():
         continue
     m = d / "vfi" / "shard0" / "manifest.json"
+    if not m.exists():
+        m = d / "vfi" / "manifest.json"
     if not m.exists():
         continue
     try:
@@ -231,7 +284,7 @@ for d in work.iterdir():
         continue
     if src.parent.name != part:
         continue
-    stem_out = re.sub(r"(?<!\d)\d{2}fps", "60fps", src.stem, count=1) if re.search(r"(?<!\d)\d{2}fps", src.stem) else f"{src.stem}_60fps"
+    stem_out = fps_pat.sub("60fps", src.stem, count=1) if fps_pat.search(src.stem) else f"{src.stem}_60fps"
     candidates = (f"{stem_out}.mkv", f"{stem_out}.mp4", f"{src.stem}_60fps.mkv", f"{src.stem}_60fps.mp4")
     if not any((outdir / name).exists() for name in candidates):
         continue
@@ -269,10 +322,10 @@ run_single() {  # $1 = 相对路径（S1-S2/013.mkv）或绝对路径；$2 = 可
       return 0
     fi
   fi
-  wdir="$(jobdir "$src")"
+  wdir="$(jobdir "$src")" || { say "无法计算工作目录（请检查 Python 环境 $PY）"; return 1; }
   say "单文件模式：$src（无 cooldown；看门狗 ${WATCHDOG_MIN} 分钟）"
   if run_guarded "one:$part/$stem" "$LOGDIR/ep_${part}_${safe}.out" "$wdir" "$OUTROOT/$part" \
-    uv run mediaboost run --input "$src" --out "$dst" "${COMMON[@]}" \
+    uv run --no-sync mediaboost run --input "$src" --out "$dst" "${COMMON[@]}" \
       --workdir "$wdir" --log-file "$LOGDIR/ep_${part}_${safe}.log"; then
     say "完成 → $(du -h "$dst" 2>/dev/null | cut -f1) $dst"
     rm -rf "$wdir"
@@ -283,7 +336,7 @@ run_single() {  # $1 = 相对路径（S1-S2/013.mkv）或绝对路径；$2 = 可
 }
 
 run_eps() {
-  for part in $PARTS; do
+  for part in "${PART_LIST[@]}"; do
     outdir="$OUTROOT/$part"
     mkdir -p "$outdir"
     for src in "$SRCROOT/$part"/*; do
@@ -300,9 +353,9 @@ run_eps() {
         say "跳过 $part/$stem（成品已存在：$(basename "$found")）"
         continue
       fi
-      wdir="$(jobdir "$src")"
+      wdir="$(jobdir "$src")" || { say "无法计算工作目录：$src"; echo "$part/$base" >>"$LOGDIR/failures.txt"; continue; }
       if run_guarded "eps:$part/$stem" "$LOGDIR/ep_${part}_${safe}.out" "$wdir" "$outdir" \
-        uv run mediaboost run --input "$src" --out "$dst" "${COMMON[@]}" \
+        uv run --no-sync mediaboost run --input "$src" --out "$dst" "${COMMON[@]}" \
           --workdir "$wdir" --log-file "$LOGDIR/ep_${part}_${safe}.log"; then
         say "完成 $part/$stem → $(du -h "$dst" 2>/dev/null | cut -f1)"
         rm -rf "$wdir"
@@ -317,15 +370,14 @@ run_eps() {
 }
 
 run_dir() {
-  for part in $PARTS; do
+  for part in "${PART_LIST[@]}"; do
     outdir="$OUTROOT/$part"
     mkdir -p "$outdir"
     if run_guarded "dir:$part" "$LOGDIR/batch_${part}.out" "$WORKROOT" "$outdir" \
-      uv run mediaboost run --input-dir "$SRCROOT/$part" --out-dir "$outdir" "${COMMON[@]}" \
+      uv run --no-sync mediaboost run --input-dir "$SRCROOT/$part" --out-dir "$outdir" "${COMMON[@]}" \
         --cooldown 5 --workdir "$WORKROOT" --log-file "$LOGDIR/batch_${part}.log"; then
       say "===== $part 完成 ====="
       cleanup_finished "$part"
-      rm -rf "$WORKROOT"/${part}_* 2>/dev/null
     else
       say "===== $part 连续失败 $((MAX_RETRY + 1)) 次，跳过 ====="
       echo "$part (dir)" >>"$LOGDIR/failures.txt"
@@ -335,12 +387,14 @@ run_dir() {
 
 do_status() {
   echo "== 输出目录 =="
-  for part in $PARTS; do
-    printf "  %-6s %s 集, %s\n" "$part" "$(ls -1 "$OUTROOT/$part" 2>/dev/null | wc -l)" "$(du -sh "$OUTROOT/$part" 2>/dev/null | cut -f1)"
+  for part in "${PART_LIST[@]}"; do
+    local cnt
+    cnt="$(find "$OUTROOT/$part" -maxdepth 1 -type f 2>/dev/null | wc -l)"
+    printf "  %-6s %s 集, %s\n" "$part" "$cnt" "$(du -sh "$OUTROOT/$part" 2>/dev/null | cut -f1)"
   done
   echo "== 段文件 =="
   du -sh "$WORKROOT" 2>/dev/null | sed 's/^/  /'
-  ls -1t "$WORKROOT" 2>/dev/null | head -3 | sed 's/^/  /'
+  find "$WORKROOT" -maxdepth 1 -mindepth 1 -printf '%T@ %f\n' 2>/dev/null | sort -nr | head -3 | cut -d' ' -f2- | sed 's/^/  /'
   echo "== 运行中 =="
   if tasklist /FI "IMAGENAME eq mediaboost.exe" 2>/dev/null | grep -qi mediaboost; then
     tasklist /FI "IMAGENAME eq mediaboost.exe" 2>/dev/null | grep -i mediaboost | sed 's/^/  /'

@@ -7,9 +7,13 @@ cd "$ROOT" || exit 1
 PARALLEL="${PARALLEL:-6}"
 CQ="${CQ:-30}"
 LOG="${REENCODE_LOG:-$ROOT/work/reencode_pool.log}"
+mkdir -p "$(dirname "$LOG")"
 say() { echo "[$(date '+%F %H:%M:%S')] $*" | tee -a "$LOG"; }
 
 LIST="$(mktemp)"
+trap 'rm -f "$LIST"' EXIT
+LOG_START=0
+[ -f "$LOG" ] && LOG_START="$(wc -l <"$LOG")"
 for d in "$@"; do
   shopt -s nullglob
   for f in "$d"/*.mkv "$d"/*.mp4; do
@@ -40,7 +44,7 @@ for ((i = 0; i < PARALLEL; i++)); do
 done
 say "已启动 $PARALLEL 个 worker（分布到 $NGPU 张 GPU）"
 for p in "${PIDS[@]}"; do wait "$p"; done
-DONE=$(grep -c "完成 .*：.* → " "$LOG" 2>/dev/null)
-FAIL=$(grep -c "失败 .*：rc=" "$LOG" 2>/dev/null)
+RUN_LOG="$(tail -n +"$((LOG_START + 1))" "$LOG" 2>/dev/null || true)"
+DONE="$(printf '%s\n' "$RUN_LOG" | grep -c "完成 .*：.* → " || true)"
+FAIL="$(printf '%s\n' "$RUN_LOG" | grep -c "失败 .*：rc=" || true)"
 say "===== 并行重编码结束：完成 $DONE，失败 $FAIL ====="
-rm -f "$LIST"

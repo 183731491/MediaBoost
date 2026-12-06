@@ -8,12 +8,13 @@ STAGE="${2:-S1-S2}"
 : "${OUTROOT:=G:/data/诛仙_60fps}"
 OUTDIR="${OUTROOT}/${STAGE}"
 LOG="${LOGDIR:-$ROOT/work}/stop_after_${EP}.log"
+mkdir -p "$(dirname "$LOG")"
 
 find_finished() {
   shopt -s nullglob
   local f
   for f in "${OUTDIR}/${EP}_60fps.mkv" "${OUTDIR}/${EP}_60fps.mp4" \
-           "${OUTDIR}/${EP}"*60fps.mkv "${OUTDIR}/${EP}"*60fps.mp4; do
+           "${OUTDIR}/${EP}"[[:space:]_.-]*60fps.mkv "${OUTDIR}/${EP}"[[:space:]_.-]*60fps.mp4; do
     [ -f "$f" ] && { echo "$f"; return 0; }
   done
   return 1
@@ -22,12 +23,12 @@ find_finished() {
 echo "[$(date '+%F %H:%M:%S')] 守卫启动：等 ${OUTDIR}/${EP}*60fps.{mkv,mp4} 落盘后停止续跑" >> "$LOG"
 while :; do
   if FOUND="$(find_finished)"; then
-    echo "[$(date '+%F %H:%M:%S')] ${EP} 已完成（$(ls -lh "$FOUND" 2>/dev/null | awk '{print $5}') ${FOUND}），停止续跑" >> "$LOG"
-    # 只杀批处理续跑脚本本身，不碰其它进程
-    MSYS_NO_PATHCONV=1 powershell -NoProfile -Command "Get-CimInstance Win32_Process | Where-Object { \$_.Name -eq 'bash.exe' -and \$_.CommandLine -match 'run_vfi_batch\.sh' } | ForEach-Object { Stop-Process -Id \$_.ProcessId -Force -ErrorAction SilentlyContinue }" >>"$LOG" 2>&1
+    echo "[$(date '+%F %H:%M:%S')] ${EP} 已完成（$(du -h "$FOUND" 2>/dev/null | cut -f1) ${FOUND}），停止续跑" >> "$LOG"
+    # 只杀批处理续跑脚本进程树，不碰其它进程
+    MSYS_NO_PATHCONV=1 powershell -NoProfile -Command "Get-CimInstance Win32_Process | Where-Object { \$_.Name -eq 'bash.exe' -and \$_.CommandLine -match 'run_vfi_batch\.sh' } | ForEach-Object { taskkill /F /T /PID \$_.ProcessId }" >>"$LOG" 2>&1
     sleep 8
-    # 收尾：万一还有本集的 mediaboost 残留进程（正常情况下已退出）
-    MSYS_NO_PATHCONV=1 powershell -NoProfile -Command "Get-CimInstance Win32_Process | Where-Object { \$_.CommandLine -match 'mediaboost\.vfi|mediaboost\.upscale' } | ForEach-Object { Stop-Process -Id \$_.ProcessId -Force -ErrorAction SilentlyContinue }" >>"$LOG" 2>&1
+    # 收尾：万一还有本集的 mediaboost 残留进程树（连带子 ffmpeg 一并清理）
+    MSYS_NO_PATHCONV=1 powershell -NoProfile -Command "Get-CimInstance Win32_Process | Where-Object { \$_.CommandLine -match 'mediaboost\.vfi|mediaboost\.upscale' } | ForEach-Object { taskkill /F /T /PID \$_.ProcessId }" >>"$LOG" 2>&1
     echo "[$(date '+%F %H:%M:%S')] 已停止（可随时用 tools/batch/run_vfi_batch.sh eps 继续）" >> "$LOG"
     exit 0
   fi
