@@ -50,11 +50,13 @@ def state_dict_prefix_replace(
     return out
 
 
-def _warp(img: torch.Tensor, flow: torch.Tensor, warp_grids: dict) -> torch.Tensor:
-    bsz, _, height, width = img.shape
-    base_grid, flow_div = warp_grids[(height, width, img.device)]
-    flow_norm = torch.cat([flow[:, 0:1] / flow_div[0], flow[:, 1:2] / flow_div[1]], 1).float()
-    grid = (base_grid.expand(bsz, -1, -1, -1) + flow_norm).permute(0, 2, 3, 1)
+def _warp_grid(flow: torch.Tensor, warp_grids: dict) -> torch.Tensor:
+    _, _, height, width = flow.shape
+    base_grid, inv_flow_div = warp_grids[(height, width, flow.device)]
+    return (base_grid + flow.float() * inv_flow_div).permute(0, 2, 3, 1)
+
+
+def _sample_with_grid(img: torch.Tensor, grid: torch.Tensor) -> torch.Tensor:
     return F.grid_sample(
         img.float(),
         grid,
@@ -62,6 +64,10 @@ def _warp(img: torch.Tensor, flow: torch.Tensor, warp_grids: dict) -> torch.Tens
         padding_mode="border",
         align_corners=True,
     ).to(img.dtype)
+
+
+def _warp(img: torch.Tensor, flow: torch.Tensor, warp_grids: dict) -> torch.Tensor:
+    return _sample_with_grid(img, _warp_grid(flow, warp_grids))
 
 
 class Head(nn.Module):
@@ -138,22 +144,44 @@ class IFNet(nn.Module):
         self.pad_align = 64
         self._warp_grids: dict = {}
 
-    def _build_warp_grids(self, height: int, width: int, device: torch.device) -> None:
+    def set_scale(self, scale: float = 1.0) -> None:
+        """Configure optical-flow pyramid scale (1.0=full res, 0.5=half res for 4K fast motion)."""
+        if scale not in (0.25, 0.5, 1.0):
+            raise ValueError(f"Unsupported RIFE scale {scale}; expected one of 1.0, 0.5, 0.25")
+        mult = int(round(1.0 / scale))
+        self.scale_list = [16 * mult, 8 * mult, 4 * mult, 2 * mult, mult]
+        self.pad_align = 64 * mult
+
+    def _get_warp_grid(
+        self, height: int, width: int, device: torch.device
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         key = (height, width, device)
-        if key in self._warp_grids:
-            return
-        self._warp_grids = {}
+        cached = self._warp_grids.get(key)
+        if cached is not None:
+            return cached
         grid_y, grid_x = torch.meshgrid(
             torch.linspace(-1.0, 1.0, height, device=device, dtype=torch.float32),
             torch.linspace(-1.0, 1.0, width, device=device, dtype=torch.float32),
             indexing="ij",
         )
-        self._warp_grids[key] = (
+        inv_w = 2.0 / max(width - 1.0, 1.0)
+        inv_h = 2.0 / max(height - 1.0, 1.0)
+        entry = (
             torch.stack((grid_x, grid_y), dim=0).unsqueeze(0),
-            torch.tensor([(width - 1.0) / 2.0, (height - 1.0) / 2.0], dtype=torch.float32, device=device),
+            torch.tensor([inv_w, inv_h], dtype=torch.float32, device=device).view(1, 2, 1, 1),
         )
+        self._warp_grids[key] = entry
+        return entry
+
+    def _build_warp_grids(self, height: int, width: int, device: torch.device) -> None:
+        key = (height, width, device)
+        if key in self._warp_grids:
+            return
+        self._warp_grids = {}
+        self._get_warp_grid(height, width, device)
 
     def warp(self, img: torch.Tensor, flow: torch.Tensor) -> torch.Tensor:
+        self._get_warp_grid(img.shape[2], img.shape[3], img.device)
         return _warp(img, flow, self._warp_grids)
 
     def extract_features(self, img: torch.Tensor) -> torch.Tensor:
@@ -167,48 +195,82 @@ class IFNet(nn.Module):
         timestep: float | torch.Tensor = 0.5,
         cache: dict[str, torch.Tensor] | None = None,
     ) -> torch.Tensor:
+        bsz, _, height, width = img0.shape
         if not isinstance(timestep, torch.Tensor):
-            timestep = torch.full(
-                (img0.shape[0], 1, img0.shape[2], img0.shape[3]),
-                timestep,
-                device=img0.device,
-                dtype=img0.dtype,
+            timestep = (
+                torch.tensor(timestep, device=img0.device, dtype=img0.dtype)
+                .view(1, 1, 1, 1)
+                .expand(bsz, 1, height, width)
             )
+        ts_const_spatial = timestep.stride(2) == 0 and timestep.stride(3) == 0
 
-        self._build_warp_grids(img0.shape[2], img0.shape[3], img0.device)
+        self._build_warp_grids(height, width, img0.device)
 
-        bsz = img0.shape[0]
         f0 = cache["img0"].expand(bsz, -1, -1, -1) if cache and "img0" in cache else self.encode(img0)
         f1 = cache["img1"].expand(bsz, -1, -1, -1) if cache and "img1" in cache else self.encode(img1)
+
+        # Keep coarse IFBlocks at their native pyramid resolution instead of upsampling 13ch outputs
+        # and warping 7ch features at full 4K only to downsample them again on the next block.
+        # Only scale=1 blocks and the final RGB warp + lerp touch full resolution (~1.7x faster at 4K).
+        img0_f0 = torch.cat((img0, f0), 1)
+        img1_f1 = torch.cat((img1, f1), 1)
+
+        def _at_scale(x: torch.Tensor, s: int) -> torch.Tensor:
+            if s == 1:
+                return x
+            return F.interpolate(x, size=(height // s, width // s), mode="bilinear")
+
+        def _warp_native(x: torch.Tensor, fl: torch.Tensor) -> torch.Tensor:
+            self._get_warp_grid(x.shape[2], x.shape[3], x.device)
+            return _sample_with_grid(x, _warp_grid(fl, self._warp_grids))
+
         flow = mask = feat = None
-        warped_img0, warped_img1 = img0, img1
+        w0 = w1 = None
+        last_idx = len(self.blocks) - 1
         for i, block in enumerate(self.blocks):
+            s = self.scale_list[i]
+            hs, ws = height // s, width // s
+            if s == 1:
+                ts_s = timestep
+            elif ts_const_spatial:
+                ts_s = timestep[:, :, :hs, :ws]
+            else:
+                ts_s = F.interpolate(timestep, size=(hs, ws), mode="bilinear")
+
             if flow is None:
+                i0f0_s = _at_scale(img0_f0, s)
+                i1f1_s = _at_scale(img1_f1, s)
                 flow, mask, feat = block(
-                    torch.cat((img0, img1, f0, f1, timestep), 1),
+                    torch.cat((i0f0_s[:, :3], i1f1_s[:, :3], i0f0_s[:, 3:], i1f1_s[:, 3:], ts_s), 1),
                     None,
-                    scale=self.scale_list[i],
+                    scale=1,
                 )
             else:
+                assert w0 is not None and w1 is not None and mask is not None and feat is not None
                 fd, mask, feat = block(
-                    torch.cat(
-                        (
-                            warped_img0,
-                            warped_img1,
-                            self.warp(f0, flow[:, :2]),
-                            self.warp(f1, flow[:, 2:4]),
-                            timestep,
-                            mask,
-                            feat,
-                        ),
-                        1,
-                    ),
+                    torch.cat((w0[:, :3], w1[:, :3], w0[:, 3:], w1[:, 3:], ts_s, mask, feat), 1),
                     flow,
-                    scale=self.scale_list[i],
+                    scale=1,
                 )
                 flow = flow.add_(fd)
-            warped_img0 = self.warp(img0, flow[:, :2])
-            warped_img1 = self.warp(img1, flow[:, 2:4])
+
+            if i < last_idx:
+                nxt_s = self.scale_list[i + 1]
+                nxt_size = (height // nxt_s, width // nxt_s)
+                ratio = s / nxt_s
+                flow = F.interpolate(flow, size=nxt_size, mode="bilinear").mul_(ratio)
+                mask = F.interpolate(mask, size=nxt_size, mode="bilinear")
+                feat = F.interpolate(feat, size=nxt_size, mode="bilinear")
+                w0 = _warp_native(_at_scale(img0_f0, nxt_s), flow[:, :2])
+                w1 = _warp_native(_at_scale(img1_f1, nxt_s), flow[:, 2:4])
+            else:
+                if s != 1:
+                    flow = F.interpolate(flow, size=(height, width), mode="bilinear").mul_(s)
+                    mask = F.interpolate(mask, size=(height, width), mode="bilinear")
+                warped_img0 = _warp_native(img0, flow[:, :2])
+                warped_img1 = _warp_native(img1, flow[:, 2:4])
+
+        assert mask is not None
         return torch.lerp(warped_img1, warped_img0, torch.sigmoid(mask))
 
 

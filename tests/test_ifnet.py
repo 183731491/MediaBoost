@@ -57,6 +57,22 @@ def test_ifnet_forward_detect_config_and_device_grid_cache():
     assert (64, 64, torch.device("cpu")) in model._warp_grids
 
 
+def test_ifnet_set_scale_and_half_scale_forward():
+    model = IFNet(head_ch=4, channels=(16, 16, 16, 16, 16)).eval()
+    model.set_scale(0.5)
+    assert model.scale_list == [32, 16, 8, 4, 2]
+    assert model.pad_align == 128
+
+    img0 = torch.rand((1, 3, 128, 128))
+    img1 = torch.rand((1, 3, 128, 128))
+    with torch.inference_mode():
+        out = model(img0, img1, timestep=0.5)
+    assert out.shape == (1, 3, 128, 128)
+
+    with pytest.raises(ValueError, match="Unsupported RIFE scale"):
+        model.set_scale(0.75)
+
+
 def test_load_rife_model_raises_file_not_found(tmp_path: Path):
     with pytest.raises(FileNotFoundError, match="找不到 RIFE 模型权重"):
         load_rife_model(tmp_path / "missing.safetensors", "cpu", torch.float32)
