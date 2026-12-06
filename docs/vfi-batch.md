@@ -25,17 +25,17 @@ RATIO=1.2 VFI_CRF=30 GPU_TEMP_MAX=55 OUT_EXT=mp4 tools/batch/run_batch.sh "F:/da
 | 3. ffmpeg | **必须带 NVENC**：`ffmpeg -encoders \| findstr nvenc` 能看到 `hevc_nvenc` | 建议 gyan.dev 的 essentials/full build |
 | 4. 驱动 | NVIDIA 驱动 ≥ 当前 CUDA 13 支持版本 | `nvidia-smi` 正常 |
 | 5. 依赖 | `uv sync --extra vfi` | 默认 `dependencies = []`，**不装 vfi extra 就没有 torch/av/numpy** |
-| 6. CUDA 版 torch | 已在 `pyproject.toml` 的 `[[tool.uv.index]] pytorch-cu130` + `[tool.uv.sources] win32` 里固定 | 国内走南大镜像；装完 `uv run python -c "import torch;print(torch.cuda.is_available())"` 应为 True |
+| 6. CUDA 版 torch | 已在 `pyproject.toml` 的 `[[tool.uv.index]] pytorch-cu130` + `[tool.uv.sources] win32` 里固定 | 国内走南大镜像；装完 `uv run --no-sync python -c "import torch;print(torch.cuda.is_available())"` 应为 True |
 | 7. RIFE 权重 | `--vfi-model` 不传时按 `default_rife_model()` 找；本机在 `C:\Users\<user>\ComfyUI-Shared\models\frame_interpolation\rife_v4.26.safetensors` | 换机器要么同名同路径，要么每次传 `--vfi-model <路径>`（可用环境变量 `EXTRA_ARGS`）|
 | 8. 磁盘 | 输入/输出/段目录留 ≥ 3 倍成品体积 | 4K 60fps crf16 约 4 GB/20min，cq30 约 1.6 GB |
 
 自检：
 
 ```bash
-uv run python -c "import torch, av, numpy; print(torch.cuda.is_available())"
+uv run --no-sync python -c "import torch, av, numpy; print(torch.cuda.is_available())"
 ffmpeg -hide_banner -encoders | grep hevc_nvenc
 nvidia-smi --query-gpu=index,name,memory.total --format=csv
-uv run python tools/batch/auto_profile.py "F:/data/诛仙/S3"   # 只读源片，打印推荐参数
+uv run --no-sync python tools/batch/auto_profile.py "F:/data/诛仙/S3"   # 只读源片，打印推荐参数
 ```
 
 ## 2. 脚本一览
@@ -107,10 +107,10 @@ B(cq) ≈ 7.9 Mbps × (像素数 / 1920×1080) × 1.81^((24 - cq)/6)
 
 ```bash
 # 单集校验
-uv run python tools/batch/verify_60fps.py "F:/data/诛仙/S3/01 4K.mkv" "G:/data/诛仙_60fps/S3/01 4K_60fps.mkv"
+uv run --no-sync python tools/batch/verify_60fps.py "F:/data/诛仙/S3/01 4K.mkv" "G:/data/诛仙_60fps/S3/01 4K_60fps.mkv"
 
 # 批量校验（示例：对目录里每集跑一遍，统计 PASS/FAIL）
-uv run python - <<'PY'
+uv run --no-sync python - <<'PY'
 import subprocess, sys
 from pathlib import Path
 src, out = Path("F:/data/诛仙/S3"), Path("G:/data/诛仙_60fps/S3")
@@ -134,7 +134,7 @@ PARALLEL=6 CQ=30 tools/batch/reencode_pool.sh "G:/data/诛仙_60fps/S3" "G:/data
 ```powershell
 git clone <repo> D:\MediaBoost; cd D:\MediaBoost
 uv sync --extra vfi
-uv run python -c "import torch; print(torch.cuda.is_available())"     # 应为 True
+uv run --no-sync python -c "import torch; print(torch.cuda.is_available())"     # 应为 True
 tools/batch/run_batch.sh "F:/data/诛仙/S1"                             # Git Bash 里执行
 ```
 

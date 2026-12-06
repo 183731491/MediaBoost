@@ -19,7 +19,7 @@
 - **FFmpeg / FFprobe**：
   - **macOS**：`brew install ffmpeg`
   - **Windows**：`winget install Gyan.FFmpeg` 或 `scoop install ffmpeg`
-- **SeedVR2 模型与 ComfyUI**（仅 `upscale` / `both` 需要）：
+- **SeedVR2 模型与 ComfyUI**（仅 `--engine seedvr2` 需要）：
   - 本机已安装包含 SeedVR2 核心节点的 ComfyUI（默认自动发现 `~/ComfyUI-Installs/ComfyUI/ComfyUI`、`~/ComfyUI`、`C:\ComfyUI` 等路径，或设置 `MEDIABOOST_COMFY_DIR`）。
   - SeedVR2 权重：`seedvr2_7b_int8_convrot.safetensors`（或 `3b`）与 `seedvr2_ema_vae_fp16.safetensors`。
 
@@ -41,34 +41,37 @@ uv sync --extra vfi
 ### 统一 CLI（推荐）
 
 ```bash
+# 提示：完成 `uv sync --extra vfi` 后，执行 `uv run` 请带 `--no-sync` 或 `--extra vfi`
+# （不带参数时 uv 会按空默认依赖重同步，把 torch/av/numpy 裁掉）。
+
 # 查看帮助与版本
-uv run mediaboost --version
-uv run mediaboost --help
+uv run --no-sync mediaboost --version
+uv run --no-sync mediaboost --help
 
 # 单文件：仅补帧（默认 2×；传 --target-fps 支持非整数倍如 24 → 60fps）
-uv run mediaboost run --input in.mp4 --out out_60fps.mp4 --task vfi --target-fps 60
+uv run --no-sync mediaboost run --input in.mp4 --out out_60fps.mp4 --task vfi --target-fps 60
 
 # 单文件：AI 超分（先用 --limit 41 试跑前 1~2 秒看画质与耗时）
-uv run mediaboost upscale --input in_720p.mp4 --out preview_2k.mp4 --scale 2.0 --limit 41
-uv run mediaboost upscale --input in_720p.mp4 --out out_2k.mp4 --scale 2.0
+uv run --no-sync mediaboost upscale --input in_720p.mp4 --out preview_2k.mp4 --scale 2.0 --limit 41
+uv run --no-sync mediaboost upscale --input in_720p.mp4 --out out_2k.mp4 --scale 2.0
 
 # 单文件：AI 超分 + RIFE 补帧一条龙（默认先低帧率超分，再补帧到 60fps）
-uv run mediaboost run --input in_720p_24fps.mp4 --out out_2k_60fps.mp4 --task both --scale 2.0 --target-fps 60
+uv run --no-sync mediaboost run --input in_720p_24fps.mp4 --out out_2k_60fps.mp4 --task both --scale 2.0 --target-fps 60
 
 # 整目录批量补帧（先 dry-run 预览，再正式执行）
-uv run mediaboost run --input-dir "/path/to/series" --task vfi --target-fps 60 --dry-run
-uv run mediaboost run --input-dir "/path/to/series" --task vfi --target-fps 60 --cooldown 10 --log-file work/batch.log
+uv run --no-sync mediaboost run --input-dir "/path/to/series" --task vfi --target-fps 60 --dry-run
+uv run --no-sync mediaboost run --input-dir "/path/to/series" --task vfi --target-fps 60 --cooldown 10 --log-file work/batch.log
 ```
 
-> **4K 显存说明**：`--vfi-batch` / `--batch` 默认 `0`（自动按像素数选）：低于 4K（≤5Mpx）用 8，4K（如 3840×1640 / 3840×2160）自动降为 4（实测约 16.9 GB/进程，速度无损约 107 ms/输入帧，避免与 `--workers 2` 并跑时把 24 GB 显存打满导致 NVENC 编码失败），5K 及以上（≥12Mpx，如 5120×2880）再用 2；也可手动传入正整数覆盖。
+> **4K 显存说明**：`--vfi-batch` / `--batch` 默认 `0`（自动按像素数选）：`<5Mpx`（1080p 及以下）用 8，`5~8Mpx`（如 3840×1608）自动降为 4，`≥8Mpx`（3840×2160 = 8.3Mpx、5K 等）再用 2——2160p 用 4 会把 24 GB 显存吃到 23.8 GB，导致 NVENC 段编码失败（batch 2 约 11 GB，速度无损）。也可手动传入正整数覆盖。
 
 Windows PowerShell 示例：
 
 ```powershell
 $env:MEDIABOOST_COMFY_DIR = "D:\ComfyUI"
 $env:MEDIABOOST_RIFE_MODEL = "D:\Models\rife_v4.26.safetensors"
-uv run mediaboost upscale --input "D:\Videos\ep1.mp4" --out "D:\Videos\ep1_2k.mp4" --scale 2.0 --encoder hevc_nvenc
-uv run mediaboost run --input "D:\Videos\ep1.mp4" --out "D:\Videos\ep1_2k_60fps.mp4" --task both --target-fps 60 --vfi-encoder hevc_nvenc
+uv run --no-sync mediaboost upscale --input "D:\Videos\ep1.mp4" --out "D:\Videos\ep1_2k.mp4" --scale 2.0 --encoder hevc_nvenc
+uv run --no-sync mediaboost run --input "D:\Videos\ep1.mp4" --out "D:\Videos\ep1_2k_60fps.mp4" --task both --target-fps 60 --vfi-encoder hevc_nvenc
 ```
 
 ## 常用环境变量
@@ -95,11 +98,14 @@ uv run mediaboost run --input "D:\Videos\ep1.mp4" --out "D:\Videos\ep1_2k_60fps.
 ├── src/mediaboost/
 │   ├── cli.py               # 统一命令行入口（mediaboost run / vfi / upscale）
 │   ├── config.py            # 跨平台路径/ComfyUI/模型发现、命名清洗、信号与日志
-│   ├── media.py             # FFmpeg/FFprobe 封装、concat 转义、原子输出
-│   ├── manifest.py          # 原子 Manifest 断点续跑与均衡分片计算
+│   ├── media.py             # FFmpeg/FFprobe/PyAV 封装、编码命令、concat 转义与原子输出
+│   ├── manifest.py          # 原子 Manifest 断点续跑、均衡分片与临时段清理
+│   ├── runner.py            # 共享三段式异步流水线、设备精度与分片合并/封装
 │   ├── models/ifnet.py      # 独立纯 PyTorch IFNet（RIFE v4.x）
-│   ├── vfi.py               # RIFE 任意帧率补帧流水线（MPS / CUDA / CPU）
-│   ├── upscale.py           # SeedVR2 AI 视频超分引擎（无头 ComfyUI 核心）
+│   ├── vfi.py               # RIFE 任意帧率补帧引擎（MPS / CUDA / CPU）
+│   ├── upscale.py           # AI 超分统一 CLI 与尺寸规划入口
+│   ├── upscale_spandrel.py  # Spandrel 高速 AI 超分引擎（RealPLKSR / SPAN / ESRGAN）
+│   ├── upscale_seedvr2.py   # SeedVR2 单步扩散精修引擎（无头 ComfyUI 核心）
 │   └── pipeline.py          # 单文件与整目录批量调度器
 ├── tools/batch/             # 批量补帧运维脚本（自动选参 / 看门狗 / 校验 / 重编码）
 │   ├── run_batch.sh         # 入口：按源目录自动推导 CRF、batch、workers 并后台启动
@@ -122,6 +128,8 @@ tools/batch/run_batch.sh "F:/data/诛仙/S1"
 ## 开发与测试
 
 ```bash
-uv run pytest
-uv run ruff check
+# 注意：uv run 会按 pyproject 的默认依赖同步环境，不带 --extra vfi 会把 torch/av/numpy 裁掉
+uv run --extra vfi pytest
+uv run --no-sync ruff check
+uv run --no-sync ruff format --check
 ```

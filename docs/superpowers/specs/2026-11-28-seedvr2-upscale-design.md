@@ -1,5 +1,8 @@
 # Comfycli SeedVR2 AI 视频超分引擎设计方案
 
+> **历史快照（勿按本文路径/命名操作）**：项目已于 2026-12-06 改名为 **mediaboost**——包目录 `src/comfycli/` → `src/mediaboost/`，CLI `comfycli` → `mediaboost`，环境变量前缀 `COMFYCLI_*` → `MEDIABOOST_*`（旧前缀仍作兼容兜底）。
+> 本文的 `src/comfycli/...` 路径与 `comfycli` 命令均为当时的写法；另注：`upscale` 的**默认引擎后来改为 Spandrel**（`--engine spandrel`），SeedVR2 变为可选的 `--engine seedvr2` 精修路径。当前行为以 [README](../../../README.md) 为准。
+
 日期：2026-11-28（已采纳精简方案：移除原有传统数学缩放，`upscale` 全面升级为 SeedVR2 AI 超分）
 
 ## 1. 背景与目标
